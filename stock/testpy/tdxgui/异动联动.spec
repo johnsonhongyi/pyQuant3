@@ -12,7 +12,7 @@ a = Analysis(
     datas=[(csv_path, "a_trade_calendar"),
         ("globalYD.ini", "."),
         ],
-    hiddenimports=['filelock'],
+    hiddenimports=['filelock', 'power_mode_client'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -36,6 +36,18 @@ import a_trade_calendar
 import tkinter as tk
 from stock_logic_utils import test_code_against_queries
 
+try:
+    import power_mode_client as _pmc
+except Exception:
+    _pmc = None
+
+
+def _is_low_power_mode() -> bool:
+    try:
+        return bool(_pmc.is_low_power_mode()) if _pmc is not None else False
+    except Exception:
+        return False
+
 # from filelock import FileLock, Timeout
 # 全局变量
 try:
@@ -395,7 +407,7 @@ def open_detailed_analysis(root):
         except Exception as e:
             analysis_text.insert(tk.END, f"\nFatal Error in Analysis: {e}")
         
-        analysis_win.after(5000, refresh_analysis)  # Update every 5s
+        analysis_win.after(30000 if _is_low_power_mode() else 5000, refresh_analysis)  # 低功耗降频至 30s
     
     def on_analysis_close():
         # save_window_position(analysis_win, "SystemAnalysis")
@@ -8323,7 +8335,7 @@ def get_monitor_next_delay_ms():
 
     if get_work_time() or (get_day_is_trade_day() and 1130 < get_now_time_int() < 1300):
         if not 1130 < get_now_time_int() < 1300:
-            delay_ms = 30000
+            delay_ms = 180000 if _is_low_power_mode() else 30000
         else:
             delay_ms = int(minutes_to_time(1300)) * 60 * 1000
     
@@ -8483,8 +8495,9 @@ def process_queue(window):
         message_cache.clear()
         last_update_time = now
 
-    # 3. 定时再次轮询
-    window.after(500, lambda: process_queue(window))  # 0.5秒轮询一次队列
+    # 3. 定时再次轮询（低功耗且无待处理消息时放宽至 5s，降低 Tk 定时器唤醒）
+    next_poll_ms = 5000 if (_is_low_power_mode() and not message_cache) else 500
+    window.after(next_poll_ms, lambda: process_queue(window))
 
 
 def parse_datetime(dt_str):
@@ -9934,8 +9947,8 @@ def check_dpi_change(root, scale_factor_holder, last_dpi_holder):
         init_monitors()
         last_dpi_holder["scale"] = current_scale
 
-    # 5 秒后继续检测
-    root.after(5000, lambda: check_dpi_change(root, scale_factor_holder, last_dpi_holder))
+    # 5 秒后继续检测（低功耗模式下放宽至 60s）
+    root.after(60000 if _is_low_power_mode() else 5000, lambda: check_dpi_change(root, scale_factor_holder, last_dpi_holder))
 
 
 def start_dpi_monitor(root):
@@ -10889,6 +10902,14 @@ def highlight_window_nobg(win, times=10, delay=300, interval=60_000):
     """
     def _flash(count):
         if not win.winfo_exists():
+            return
+        # 低功耗闲置模式下暂停置顶闪烁动画，避免持续唤醒 DWM/GDI
+        if _is_low_power_mode():
+            try:
+                win.configure(bg="SystemButtonFace")
+            except Exception:
+                pass
+            win.after(max(interval, 60000), _flash, 0)
             return
         # 每次闪烁前把窗口提前
         if count == 0:
@@ -13277,16 +13298,17 @@ def flush_alerts():
             except Exception as e:
                 logger.exception(f"刷新报警中心失败: {e}")
         else:
-            # 若没有新报警，但报警中心开着，同样刷新以保证 dff / dff2 / rank 实时自动刷新变动
-            if alert_window and alert_window.winfo_exists() and alert_tree is not None:
+            # 若没有新报警，但报警中心开着，仅非低功耗态自动刷新以保证 dff / dff2 / rank 实时变动
+            if (not _is_low_power_mode()) and alert_window and alert_window.winfo_exists() and alert_tree is not None:
                 try:
                     refresh_alert_center()
                 except Exception:
                     pass
 
-        # 安排下次执行
+        # 安排下次执行（低功耗/午休无新报警时放宽至 120s，杜绝午休每 30s 重绘报警表）
         if (get_day_is_trade_day() and get_now_time_int() < 1505) or get_work_time():
-            flush_alerts_after_id = root.after(30000, flush_alerts)
+            next_flush_ms = 120000 if (_is_low_power_mode() and not alerts_buffer) else 30000
+            flush_alerts_after_id = root.after(next_flush_ms, flush_alerts)
         else:
             flush_alerts_after_id = root.after(delay_ms, flush_alerts)
 
@@ -13657,7 +13679,7 @@ def refresh_all_stock_data():
 
     if get_work_time() or (get_day_is_trade_day() and 1130 < get_now_time_int() < 1300):
         if not 1130 < get_now_time_int() < 1300:
-            delay_ms = 60 * 1000
+            delay_ms = (180 if _is_low_power_mode() else 60) * 1000
             root.after(delay_ms, refresh_all_stock_data)
             status_label2.config(text=f"alert刷新 {format_next_time(delay_ms)}")
         else:

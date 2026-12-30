@@ -462,3 +462,27 @@ def test_outside_window_input_active_runtime_state_elevates_to_standby():
     assert st_idle.mode == pmb.MODE_DEEP_LOW_POWER
     assert st_idle.is_low_power is True
 
+
+def test_write_runtime_state_mirrors_to_shared_path():
+    with tempfile.TemporaryDirectory() as td:
+        primary = Path(td) / "primary" / "power_plan_runtime_state.json"
+        mirror = Path(td) / "shared" / "power_plan_runtime_state.json"
+        ok = pmb.write_runtime_state(
+            "low",
+            active_guid="LOW-GUID",
+            reason="steady",
+            rule_name="午休节能",
+            path=primary,
+            mirror_path=mirror,
+            host="TEST-HOST",
+        )
+        assert ok is True
+        assert primary.exists()
+        assert mirror.exists()
+        d1 = json.loads(primary.read_text(encoding="utf-8"))
+        d2 = json.loads(mirror.read_text(encoding="utf-8"))
+        assert d1 == d2
+        assert d2["mode"] == "low"
+        assert d2["host"] == "TEST-HOST"
+        assert d2["rule_name"] == "午休节能"
+

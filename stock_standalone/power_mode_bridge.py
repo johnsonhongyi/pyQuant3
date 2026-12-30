@@ -95,6 +95,11 @@ def resolve_power_runtime_state_path() -> Path:
     return _resolve_data_dir() / "power_plan_runtime_state.json"
 
 
+def resolve_shared_runtime_state_path() -> Path:
+    """返回跨项目通用用户级运行时状态镜像路径：~/.power_plan_manager/power_plan_runtime_state.json。"""
+    return Path.home() / ".power_plan_manager" / "power_plan_runtime_state.json"
+
+
 # ==============================================================================
 # 时间与交易日历辅助
 # ==============================================================================
@@ -529,6 +534,24 @@ def load_runtime_state(*, force: bool = False, host: Optional[str] = None) -> Op
     return raw
 
 
+def _atomic_write_json(target_path: Path, payload: Dict[str, Any]) -> bool:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f"{target_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target_path)
+        return True
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
 def write_runtime_state(
     mode: str,
     active_guid: str = "",
@@ -537,6 +560,7 @@ def write_runtime_state(
     *,
     path: Optional[Path] = None,
     host: Optional[str] = None,
+    mirror_path: Optional[Path] = None,
 ) -> bool:
     """原子写入管理器运行时状态（仅在状态变化时由 PowerPlanWorker 调用，禁止轮询写入）。"""
     target_path = Path(path or resolve_power_runtime_state_path())
@@ -549,20 +573,24 @@ def write_runtime_state(
         "updated_at": time.time(),
     }
     try:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target_path.with_name(f"{target_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, target_path)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+        _atomic_write_json(target_path, payload)
+        # 生产写入同步原子镜像至 ~/.power_plan_manager/，供异动联动等独立项目免硬编码读取（pytest 默认跳过防污染）
+        mp = (
+            mirror_path
+            if mirror_path is not None
+            else (
+                resolve_shared_runtime_state_path()
+                if (path is None and "PYTEST_CURRENT_TEST" not in os.environ)
+                else None
+            )
+        )
+        if mp is not None:
+            try:
+                mp_path = Path(mp)
+                if mp_path.resolve(strict=False) != target_path.resolve(strict=False):
+                    _atomic_write_json(mp_path, payload)
+            except Exception:
+                pass
         invalidate_power_mode_cache()
         return True
     except Exception:

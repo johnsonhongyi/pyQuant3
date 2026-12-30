@@ -87,9 +87,13 @@ if not defined PYTHON_EXEC (
     pause
     exit /b 1
 )
+rem 将目标 Conda 环境的根目录 / Library\bin / DLLs 置于 PATH 最前，防止误卷入 base miniconda3 的旧版 tcl86t.dll/tk86t.dll (8.6.12 vs 8.6.15)
+for %%p in ("%PYTHON_EXEC%") do set "PY_ENV_DIR=%%~dpp"
+set "PATH=!PY_ENV_DIR!;!PY_ENV_DIR!Library\bin;!PY_ENV_DIR!DLLs;!PATH!"
 
-rem 6. 项目配置与命名对齐 (Nuitka 专享 _Nuitka 后缀，避免覆盖 PyInstaller 版本)
+rem 6. 项目配置与命名对齐 (使用纯 ASCII 临时入口避免 MinGW GCC 14.2.0 在中文 .build 目录下 -I. 找不到 __constants.h)
 set "MAIN_SCRIPT=异动联动.py"
+set "BUILD_ENTRY=_build_yd_link.py"
 set "OUTPUT_NAME=异动联动_Nuitka.exe"
 set "OUTPUT_DIR=build"
 set "ICON_FILE=app.ico"
@@ -196,10 +200,11 @@ set CMD="%PYTHON_EXEC%" -m nuitka ^
     --include-module=tables._comp_lzo ^
     --include-module=tables._comp_bzip2 ^
     --include-module=filelock ^
+    --include-module=power_mode_client ^
     --include-module=_ssl ^
     --include-module=_hashlib ^
     --include-package=a_trade_calendar ^
-    "%MAIN_SCRIPT%"
+    "%BUILD_ENTRY%"
 
 rem 11. 演练模式 (--dry-run) 支持
 if "!DRY_RUN!"=="1" (
@@ -221,7 +226,13 @@ if exist "%OUTPUT_DIR%\%OUTPUT_NAME%" (
     echo [INFO] Archived previous build to %ARCHIVE_DIR%
 )
 
-rem 13. 执行正式编译
+rem 13. 执行正式编译（拷贝纯 ASCII 入口文件，结束时自动清理）
+copy /y "%MAIN_SCRIPT%" "%BUILD_ENTRY%" >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] Failed to create temporary ASCII build entry: %BUILD_ENTRY%
+    set "PATH=%OLD_PATH%"
+    exit /b 1
+)
 echo ==========================================
 echo BUILD START: %OUTPUT_NAME%
 echo ==========================================
@@ -229,6 +240,7 @@ echo !CMD!
 echo.
 call !CMD!
 set "BUILD_RESULT=!ERRORLEVEL!"
+del /f /q "%BUILD_ENTRY%" >nul 2>&1
 
 rem 14. 结果检查与收尾
 echo.
