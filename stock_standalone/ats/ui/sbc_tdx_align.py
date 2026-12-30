@@ -386,10 +386,24 @@ def compute_tdx_align_intraday(
         key: np.full(n, np.nan, dtype=float) for key, _ in TDX_ALIGN_VWAP_WINDOWS
     }
 
+    # 用历史完整交易日中位 bar 数作为最新（可能盘中未收盘）交易日的基准长度
+    completed_lengths = [e_i - s_i for s_i, e_i, _ in day_segments[:-1] if (e_i - s_i) > 1]
+    typical_bars = int(np.median(completed_lengths)) if completed_lengths else 240
+
     for s_i, e_i, d_s in day_segments:
+        m = e_i - s_i
         day_cum_amt = np.cumsum(bar_amt[s_i:e_i])
         day_cum_vol = np.cumsum(bar_vol[s_i:e_i])
         seg_fb = np.where(np.isfinite(vwap_fallback[s_i:e_i]) & (vwap_fallback[s_i:e_i] > 0.0), vwap_fallback[s_i:e_i], closes[s_i:e_i])
+
+        # 计算当日最老一天平滑淡出系数 fade: 首根 bar=1.0(无缝衔接昨日收盘), 末根 bar=0.0(精确等于N日收盘VWAP)
+        if m <= 1:
+            fade = np.zeros(m, dtype=float)
+        elif s_i < latest_day_start_idx:
+            fade = np.clip(1.0 - np.arange(m, dtype=float) / float(m - 1), 0.0, 1.0)
+        else:
+            denom = float(max(m, typical_bars) - 1)
+            fade = np.clip(1.0 - np.arange(m, dtype=float) / max(1.0, denom), 0.0, 1.0)
 
         prev_days = [dd for dd in all_days if dd < d_s]
         for key, win_days in TDX_ALIGN_VWAP_WINDOWS:
@@ -397,8 +411,13 @@ def compute_tdx_align_intraday(
             sub_days = prev_days[-k_prev:] if k_prev > 0 and len(prev_days) >= k_prev else prev_days
             hpv = sum(day_pv_map[dd][0] for dd in sub_days)
             hv = sum(day_pv_map[dd][1] for dd in sub_days)
-            num = hpv + day_cum_amt
-            den = hv + day_cum_vol
+            if len(prev_days) >= win_days:
+                old_amt, old_vol = day_pv_map[prev_days[-win_days]]
+                num = hpv + old_amt * fade + day_cum_amt
+                den = hv + old_vol * fade + day_cum_vol
+            else:
+                num = hpv + day_cum_amt
+                den = hv + day_cum_vol
             vals = np.where(den > 0.0, num / np.where(den > 0.0, den, 1.0), seg_fb)
             curves[key][s_i:e_i] = vals
 

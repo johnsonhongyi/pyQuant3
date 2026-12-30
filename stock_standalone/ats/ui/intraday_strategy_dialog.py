@@ -929,6 +929,7 @@ class SBCChartCanvas(QWidget):
         self._tdx_pv_fetching_codes = set()
         self._tdx_pv_retry_after = {}
         self._tdx_align_cache = None
+        self._tdx_readout_toggle_rect = None
         self.amplitude_info = {}  # 📊 存储标的近 5 日振幅高低与活跃度指标 (均振、极值、每日明细)
         self._amplitude_fetching_codes = set()
         self._amplitude_retry_after = {}
@@ -1196,23 +1197,8 @@ class SBCChartCanvas(QWidget):
         overlay,
         p_dec: int = 2,
     ):
-        """在主图左上角绘制通达信同款竖排数值面板（H / 3V / 5V / 10V / 20V），自动避让活跃度卡片。"""
-        if overlay is None or not getattr(self, "tdx_align_enabled", True):
-            return
-        lines_cfg = getattr(self, "tdx_align_lines", {}) or {}
-        show_trend = bool(getattr(self, "tdx_align_show_trend", True))
-        rows = []
-        for key in TDX_ALIGN_LINE_KEYS:
-            if not lines_cfg.get(key, True):
-                continue
-            val = float(overlay.latest_values.get(key, 0.0) or 0.0)
-            if val <= 0.0 or not np.isfinite(val):
-                continue
-            arrow = f" {overlay.slopes.get(key, '')}" if (show_trend and key != "H" and overlay.slopes.get(key)) else ""
-            rows.append((key, f"{key}:{val:.{p_dec}f}{arrow}", QColor(TDX_ALIGN_COLORS[key])))
-        if not rows:
-            return
-
+        """在主图左上角绘制多日VWAP/对齐TDX竖排数值面板（H / 3V / 5V / 10V / 20V），内置显式开/关按钮。"""
+        self._tdx_readout_toggle_rect = None
         p_mode = str(getattr(self, "period_mode", "1m")).lower().strip()
         is_kline = p_mode in ("5m", "15m", "30m", "60m", "day", "2d", "2k", "3k", "week", "month")
         has_amp_hud = bool(getattr(self, "show_info_hud", True) and (getattr(self, "amplitude_info", None) or {}).get("days"))
@@ -1228,8 +1214,44 @@ class SBCChartCanvas(QWidget):
             box_y = int(margin_top + (54 if has_amp_hud else 18))
 
         box_x = int(margin_left + 4)
+
+        if not getattr(self, "tdx_align_enabled", True):
+            if box_y + 18 > margin_top + chart_h - 4:
+                return
+            chip_txt = "VWAP 关 · 点开"
+            painter.save()
+            painter.setFont(QFont("Microsoft YaHei", 7, QFont.Weight.Bold))
+            fm_c = painter.fontMetrics()
+            chip_w = fm_c.horizontalAdvance(chip_txt) + 12
+            chip_h = 17
+            painter.setPen(QPen(QColor("#334155"), 1))
+            painter.setBrush(QBrush(QColor(15, 23, 42, 185)))
+            painter.drawRoundedRect(box_x, box_y, chip_w, chip_h, 3, 3)
+            painter.setPen(QPen(QColor("#94A3B8")))
+            painter.drawText(box_x + 6, box_y + 12, chip_txt)
+            painter.restore()
+            self._tdx_readout_toggle_rect = QRect(box_x, box_y, chip_w, chip_h)
+            return
+
+        if overlay is None:
+            return
+        lines_cfg = getattr(self, "tdx_align_lines", {}) or {}
+        show_trend = bool(getattr(self, "tdx_align_show_trend", True))
+        rows = []
+        for key in TDX_ALIGN_LINE_KEYS:
+            if not lines_cfg.get(key, True):
+                continue
+            val = float(overlay.latest_values.get(key, 0.0) or 0.0)
+            if val <= 0.0 or not np.isfinite(val):
+                continue
+            arrow = f" {overlay.slopes.get(key, '')}" if (show_trend and key != "H" and overlay.slopes.get(key)) else ""
+            rows.append((key, f"{key}:{val:.{p_dec}f}{arrow}", QColor(TDX_ALIGN_COLORS[key])))
+        if not rows:
+            return
+
         line_h = 14
-        box_h = len(rows) * line_h + 6
+        header_h = 14
+        box_h = header_h + len(rows) * line_h + 4
         if box_y + box_h > margin_top + chart_h - 4:
             return
 
@@ -1237,15 +1259,39 @@ class SBCChartCanvas(QWidget):
         painter.setFont(font)
         fm = painter.fontMetrics()
         max_w = max(fm.horizontalAdvance(txt) for _, txt, _ in rows)
-        box_w = max_w + 12
+        hdr_font = QFont("Microsoft YaHei", 7, QFont.Weight.Bold)
+        painter.setFont(hdr_font)
+        hdr_w = painter.fontMetrics().horizontalAdvance("多日VWAP") + 24
+        box_w = max(max_w + 12, hdr_w)
 
         painter.save()
         painter.setPen(QPen(QColor("#253248"), 1))
-        painter.setBrush(QBrush(QColor(10, 15, 26, 185)))
+        painter.setBrush(QBrush(QColor(10, 15, 26, 190)))
         painter.drawRoundedRect(box_x, box_y, box_w, box_h, 3, 3)
+
+        # 顶栏标题与显式关闭按钮 [×]
+        painter.setFont(hdr_font)
+        painter.setPen(QPen(QColor("#94A3B8")))
+        painter.drawText(box_x + 6, box_y + 11, "多日VWAP")
+        close_size = 12
+        close_x = box_x + box_w - close_size - 3
+        close_y = box_y + 2
+        painter.setPen(QPen(QColor("#475569"), 1))
+        painter.setBrush(QBrush(QColor(30, 41, 59, 210)))
+        painter.drawRoundedRect(close_x, close_y, close_size, close_size, 2, 2)
+        painter.setPen(QPen(QColor("#CBD5E1")))
+        painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
+        painter.drawText(QRect(close_x, close_y - 1, close_size, close_size), Qt.AlignmentFlag.AlignCenter, "×")
+        self._tdx_readout_toggle_rect = QRect(close_x - 3, close_y - 2, close_size + 6, close_size + 6)
+
+        # 细分隔线
+        painter.setPen(QPen(QColor("#1E293B"), 1))
+        painter.drawLine(box_x + 4, box_y + header_h, box_x + box_w - 4, box_y + header_h)
+
+        painter.setFont(font)
         for idx_r, (_k, txt, col) in enumerate(rows):
             painter.setPen(QPen(col))
-            painter.drawText(box_x + 6, box_y + 13 + idx_r * line_h, txt)
+            painter.drawText(box_x + 6, box_y + header_h + 12 + idx_r * line_h, txt)
         painter.restore()
 
     def _draw_tdx_align_intraday(
@@ -2493,6 +2539,20 @@ class SBCChartCanvas(QWidget):
         elif event.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton):
             self._left_press_pos = mouse_pos
             self._mouse_press_pt = mouse_pos
+            # 📐 优先检查是否点击了左上角多日VWAP面板的显式开/关按钮
+            toggle_rect = getattr(self, "_tdx_readout_toggle_rect", None)
+            if event.button() == Qt.MouseButton.LeftButton and toggle_rect is not None:
+                m_pt = mouse_pos.toPoint() if hasattr(mouse_pos, 'toPoint') else QPoint(int(mouse_pos.x()), int(mouse_pos.y()))
+                if toggle_rect.contains(m_pt):
+                    parent_win = self.window()
+                    if is_alt_modifier_active(event):
+                        cfg = self.get_tdx_align_config()
+                        cfg["enabled"] = not cfg["enabled"]
+                        sync_all_open_sbc_tdx_align(cfg, trigger_dlg=parent_win if isinstance(parent_win, SBCIntradayChartDialog) else None)
+                    else:
+                        self.toggle_tdx_align()
+                    event.accept()
+                    return
             # 🎯 优先检查是否点击命中了买卖信号标签或关键成交点 (点击收益与持仓连线交互)
             if event.button() == Qt.MouseButton.LeftButton and getattr(self, '_signal_hit_boxes', None):
                 m_pt = mouse_pos.toPoint() if hasattr(mouse_pos, 'toPoint') else QPoint(int(mouse_pos.x()), int(mouse_pos.y()))
@@ -4377,9 +4437,8 @@ class SBCChartCanvas(QWidget):
             painter.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
             painter.drawText(int(margin_left + chart_w + 3), int(label_y + 3), label_text)
 
-        # 📐 左上角 TDX 对齐竖排数值面板（H / 3V / 5V / 10V / 20V）
-        if tdx_overlay is not None:
-            self._draw_tdx_align_readout(painter, margin_left, margin_top, chart_h, tdx_overlay, p_dec=p_dec)
+        # 📐 左上角多日VWAP/TDX对齐竖排数值面板（H / 3V / 5V / 10V / 20V，含显式开/关按钮）
+        self._draw_tdx_align_readout(painter, margin_left, margin_top, chart_h, tdx_overlay, p_dec=p_dec)
 
         # 通道关键位只覆盖当前交易日，并贴近最新数据点显示在图内；颜色、底板和线型均与 VWAP/现价区分。
         if chan and len(prices) > 0:
@@ -5555,8 +5614,7 @@ class SBCChartCanvas(QWidget):
                 painter.setPen(QPen(col))
                 painter.drawText(int(margin_left + chart_w + 3), int(adj_y + 3), text)
 
-        if tdx_kline_overlay is not None:
-            self._draw_tdx_align_readout(painter, margin_left, margin_top, chart_h, tdx_kline_overlay, p_dec=k_dec)
+        self._draw_tdx_align_readout(painter, margin_left, margin_top, chart_h, tdx_kline_overlay, p_dec=k_dec)
 
         # 9. 🌟 绘制 SBC 买卖信号 (自适应智能避让 K 线实体 + 布局缓存 + 半透明毛玻璃 + 高对比度清晰设计)
         if self.signals:
@@ -8632,7 +8690,7 @@ class SBCIntradayChartDialog(QWidget):
         enabled = bool(cfg["enabled"])
         active_lines = [k for k in TDX_ALIGN_LINE_KEYS if cfg["lines"].get(k, True)]
         trend_str = "开" if cfg["show_trend"] else "关"
-        button.setText("📐TDX:开" if enabled else "📐TDX:关")
+        button.setText("📐VWAP:开" if enabled else "📐VWAP:关")
         if enabled:
             button.setStyleSheet(
                 "QToolButton { background-color: #1a2e22; color: #00ff88; font-weight: bold; "
@@ -8642,10 +8700,10 @@ class SBCIntradayChartDialog(QWidget):
             )
             lines_desc = " / ".join(active_lines) if active_lines else "无"
             button.setToolTip(
-                f"快捷键: W 键 (对齐 TDX: 【已开启】)\n"
+                f"快捷键: W 键 (多日VWAP / 对齐TDX: 【已开启】)\n"
                 f"• 已显示 ({len(active_lines)}条): {lines_desc}\n"
                 f"• 趋势线: {trend_str}\n"
-                f"• 单击: 开关总显示 | 点右侧箭头: 勾选单条线与趋势线\n"
+                f"• 单击或点图内面板 [×]: 开关总显示 | 点右侧箭头: 勾选单条线与趋势线\n"
                 f"• 按住 Alt 点击/操作: 同步所有已打开窗口"
             )
         else:
@@ -8656,8 +8714,8 @@ class SBCIntradayChartDialog(QWidget):
                 "QToolButton::menu-button { border-left: 1px solid #333344; width: 12px; }"
             )
             button.setToolTip(
-                "快捷键: W 键 (对齐 TDX: 【已关闭】)\n"
-                "• 单击或按 W 开启 H/3V/5V/10V/20V 对齐\n"
+                "快捷键: W 键 (多日VWAP / 对齐TDX: 【已关闭】)\n"
+                "• 单击、按 W 或点图内 [VWAP 关 · 点开] 开启 H/3V/5V/10V/20V 对齐\n"
                 "• 点右侧箭头: 勾选需要显示的线条与趋势线\n"
                 "• 按住 Alt 点击/操作: 同步所有已打开窗口"
             )
