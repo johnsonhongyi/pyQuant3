@@ -36,6 +36,7 @@ try:
         QCheckBox, QComboBox, QSpinBox, QTimeEdit, QListWidget, QMessageBox, QInputDialog,
         QPlainTextEdit, QMenu, QTableWidget, QTableWidgetItem, QHeaderView, QLineEdit,
         QAbstractItemView, QWidget, QFileDialog, QApplication, QTabWidget, QSplitter, QSizePolicy,
+        QScrollArea, QFrame,
     )
     _HAS_QT = True
 except Exception:  # 允许在无 Qt 环境下导入以便单元测试
@@ -2400,6 +2401,64 @@ if _HAS_QT:
                 "plan_guid": str(self.cbo_plan.currentData() or "").lower(),
             })
 
+    class _TableHeightDragHandle(QFrame):
+        """策略表底部可拖拽高度调节条（支持上下拖动缩放并自动持久化，双击自动贴合内容）。"""
+
+        height_changed = pyqtSignal(int)
+        drag_finished = pyqtSignal(int)
+        double_clicked = pyqtSignal()
+
+        def __init__(self, target: QWidget, *, min_h: int = 80, max_h: int = 560, parent=None):
+            super().__init__(parent)
+            self._target = target
+            self._min_h = int(min_h)
+            self._max_h = int(max_h)
+            self._dragging = False
+            self._start_y = 0.0
+            self._start_h = 0
+            self.setFixedHeight(8)
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+            self.setToolTip("上下拖拽调整策略表高度（松开自动保存；双击贴合当前行数）")
+            self.setStyleSheet(
+                "QFrame{background:#1e293b;border:1px solid #334155;border-radius:3px;}"
+                "QFrame:hover{background:#3b82f6;border-color:#60a5fa;}"
+            )
+
+        def mousePressEvent(self, event):
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._dragging = True
+                self._start_y = float(event.globalPosition().y())
+                self._start_h = int(self._target.height())
+                event.accept()
+                return
+            super().mousePressEvent(event)
+
+        def mouseMoveEvent(self, event):
+            if self._dragging:
+                dy = float(event.globalPosition().y()) - self._start_y
+                new_h = max(self._min_h, min(self._max_h, int(round(self._start_h + dy))))
+                if new_h != self._target.height():
+                    self._target.setFixedHeight(new_h)
+                    self.height_changed.emit(new_h)
+                event.accept()
+                return
+            super().mouseMoveEvent(event)
+
+        def mouseReleaseEvent(self, event):
+            if self._dragging and event.button() == Qt.MouseButton.LeftButton:
+                self._dragging = False
+                self.drag_finished.emit(int(self._target.height()))
+                event.accept()
+                return
+            super().mouseReleaseEvent(event)
+
+        def mouseDoubleClickEvent(self, event):
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.double_clicked.emit()
+                event.accept()
+                return
+            super().mouseDoubleClickEvent(event)
+
     class PowerPlanDialog(QDialog):
         _instance = None
 
@@ -2426,16 +2485,29 @@ if _HAS_QT:
             self.cfg = PowerPlanStore.load()
             self._bg_task: Optional[_PowerTaskWorker] = None
             self.setWindowTitle("⚡ 电源计划备份与自动切换")
-            self.setMinimumSize(780, 560)
+            self.setMinimumSize(680, 420)
             self.resize(840, 680)
             self._schedules: List[Dict[str, Any]] = []
             self._plans_cache: List[Dict[str, Any]] = []
             self._updating_schedule_tbl = False
-            self.setStyleSheet("QDialog{background:#0f172a;color:#e2e8f0;}QLabel,QCheckBox{color:#e2e8f0;}"
-                               "QGroupBox{color:#93c5fd;border:1px solid #334155;margin-top:8px;padding-top:10px;}"
-                               "QPushButton{background:#1e40af;color:white;padding:5px 10px;border-radius:4px;}"
-                               "QListWidget,QPlainTextEdit,QComboBox,QSpinBox,QTimeEdit,QTableWidget{background:#1e293b;color:#e2e8f0;gridline-color:#334155;}"
-                               "QHeaderView::section{background:#334155;color:#e2e8f0;padding:3px;border:none;}")
+            self._schedule_tbl_height = 122
+            self.setStyleSheet(
+                "QDialog{background:#0f172a;color:#e2e8f0;}QLabel,QCheckBox{color:#e2e8f0;}"
+                "QGroupBox{color:#93c5fd;border:1px solid #334155;margin-top:8px;padding-top:10px;}"
+                "QPushButton{background:#1e40af;color:white;padding:5px 10px;border-radius:4px;}"
+                "QLineEdit{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:3px;padding:3px 6px;}"
+                "QListWidget,QPlainTextEdit,QComboBox,QSpinBox,QTimeEdit,QTableWidget{background:#1e293b;color:#e2e8f0;gridline-color:#334155;}"
+                "QHeaderView::section{background:#334155;color:#e2e8f0;padding:3px;border:none;}"
+                "QScrollArea{background:#0f172a;border:none;}"
+                "QScrollBar:vertical{background:#0f172a;width:10px;margin:0;}"
+                "QScrollBar::handle:vertical{background:#334155;border-radius:4px;min-height:24px;}"
+                "QScrollBar::handle:vertical:hover{background:#60a5fa;}"
+                "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
+                "QScrollBar:horizontal{background:#0f172a;height:10px;margin:0;}"
+                "QScrollBar::handle:horizontal{background:#334155;border-radius:4px;min-width:24px;}"
+                "QScrollBar::handle:horizontal:hover{background:#60a5fa;}"
+                "QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal{width:0;}"
+            )
             self._build()
             self._refresh_all()
             _attach_dialog_geometry(self, "PowerPlanDialog", 840, 680)
@@ -2447,21 +2519,36 @@ if _HAS_QT:
                 if not gp.exists():
                     return
                 raw = json.loads(gp.read_text(encoding="utf-8"))
-                sizes = raw.get("machines", {}).get(socket.gethostname(), {}).get("PowerPlanDialog_splitter")
+                node = raw.get("machines", {}).get(socket.gethostname(), {})
+                sizes = node.get("PowerPlanDialog_splitter")
                 if (isinstance(sizes, list) and len(sizes) == 2
                         and all(isinstance(v, (int, float)) and v >= 60 for v in sizes)):
                     self.splitter.setSizes([int(sizes[0]), int(sizes[1])])
+                tbl_h = node.get("PowerPlanDialog_schedule_table_height")
+                if isinstance(tbl_h, (int, float)) and 80 <= int(tbl_h) <= 560:
+                    self._apply_schedule_table_height(int(tbl_h), persist=False)
             except Exception:
                 pass
+
+        def _apply_schedule_table_height(self, height: int, *, persist: bool = False):
+            h = max(80, min(560, int(height)))
+            self._schedule_tbl_height = h
+            self.tbl_schedules.setFixedHeight(h)
+            if persist:
+                self._save_splitter_sizes()
+
+        def _autofit_schedule_table_height(self):
+            hdr_h = max(26, int(self.tbl_schedules.horizontalHeader().height() or 28))
+            row_h = max(24, int(self.tbl_schedules.verticalHeader().defaultSectionSize() or 28))
+            rows = max(1, int(self.tbl_schedules.rowCount()))
+            target_h = max(80, min(560, hdr_h + rows * row_h + 8))
+            self._apply_schedule_table_height(target_h, persist=True)
 
         def _save_splitter_sizes(self):
             t = getattr(self, "_splitter_save_timer", None)
             if t is not None:
                 t.stop()
             try:
-                sizes = [int(v) for v in self.splitter.sizes()]
-                if len(sizes) != 2 or any(v < 60 for v in sizes):
-                    return
                 gp = _dialog_geometry_path()
                 host = socket.gethostname()
                 full: Dict[str, Any] = {"machines": {}}
@@ -2472,7 +2559,13 @@ if _HAS_QT:
                             full = loaded
                     except Exception:
                         pass
-                full["machines"].setdefault(host, {})["PowerPlanDialog_splitter"] = sizes
+                node = full["machines"].setdefault(host, {})
+                sizes = [int(v) for v in self.splitter.sizes()]
+                if len(sizes) == 2 and all(v >= 60 for v in sizes):
+                    node["PowerPlanDialog_splitter"] = sizes
+                tbl_h = int(getattr(self, "_schedule_tbl_height", 0) or 0)
+                if 80 <= tbl_h <= 560:
+                    node["PowerPlanDialog_schedule_table_height"] = tbl_h
                 gp.parent.mkdir(parents=True, exist_ok=True)
                 tmp = gp.with_suffix(gp.suffix + f".tmp.{os.getpid()}")
                 tmp.write_text(json.dumps(full, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2517,11 +2610,19 @@ if _HAS_QT:
             self._splitter_save_timer.setInterval(400)
             self._splitter_save_timer.timeout.connect(self._save_splitter_sizes)
             self.splitter.splitterMoved.connect(lambda _pos, _idx: self._splitter_save_timer.start())
+            self.tabs.setMinimumHeight(180)
             self.splitter.addWidget(self.tabs)
             outer.addWidget(self.splitter, 1)
 
-            # Tab 1: 高频日常设置（一屏全览，无需整窗滚动）
+            # Tab 1: 高频日常设置（小屏/矮窗口自适应滚动条，绝不挤压裁剪）
+            self.scroll_main = QScrollArea()
+            self.scroll_main.setWidgetResizable(True)
+            self.scroll_main.setFrameShape(QFrame.Shape.NoFrame)
+            self.scroll_main.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.scroll_main.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             tab_main = QWidget()
+            tab_main.setStyleSheet("QWidget#PowerTabMain{background:#0f172a;}")
+            tab_main.setObjectName("PowerTabMain")
             lay_main = QVBoxLayout(tab_main)
             lay_main.setContentsMargins(10, 10, 10, 10)
             lay_main.setSpacing(10)
@@ -2544,7 +2645,7 @@ if _HAS_QT:
             self.cbo_low = QComboBox()
             gl.addWidget(self.cbo_low, 1, 3)
 
-            # 多策略表格（固定紧凑高度，默认展示 3~4 行，超出滚动）
+            # 多策略表格（默认紧凑贴合 3 行；底部可拖拽调节条手动缩放并自动持久化）
             self.tbl_schedules = QTableWidget(0, 6)
             self.tbl_schedules.setHorizontalHeaderLabels(["启用", "策略名称", "模式", "时段", "星期", "条件"])
             self.tbl_schedules.verticalHeader().setVisible(False)
@@ -2552,7 +2653,8 @@ if _HAS_QT:
             self.tbl_schedules.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
             self.tbl_schedules.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
             self.tbl_schedules.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-            self.tbl_schedules.setMinimumHeight(130)
+            self.tbl_schedules.setMinimumHeight(80)
+            self.tbl_schedules.setFixedHeight(self._schedule_tbl_height)
             self.tbl_schedules.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             shdr = self.tbl_schedules.horizontalHeader()
             shdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
@@ -2565,7 +2667,18 @@ if _HAS_QT:
             self.tbl_schedules.itemChanged.connect(self._on_schedule_item_changed)
             self.tbl_schedules.cellDoubleClicked.connect(lambda r, c: self._edit_schedule(r))
             gl.addWidget(self.tbl_schedules, 2, 0, 1, 4)
-            gl.setRowStretch(2, 1)
+
+            self.tbl_schedules_handle = _TableHeightDragHandle(
+                self.tbl_schedules, min_h=80, max_h=560, parent=g3
+            )
+            self.tbl_schedules_handle.height_changed.connect(
+                lambda h: setattr(self, "_schedule_tbl_height", int(h))
+            )
+            self.tbl_schedules_handle.drag_finished.connect(
+                lambda h: self._apply_schedule_table_height(h, persist=True)
+            )
+            self.tbl_schedules_handle.double_clicked.connect(self._autofit_schedule_table_height)
+            gl.addWidget(self.tbl_schedules_handle, 3, 0, 1, 4)
 
             sb = QHBoxLayout()
             sb.setSpacing(6)
@@ -2591,7 +2704,7 @@ if _HAS_QT:
                       self.btn_sched_edit, self.btn_sched_del, self.btn_sched_up, self.btn_sched_down):
                 sb.addWidget(b)
             sb.addStretch(1)
-            gl.addLayout(sb, 3, 0, 1, 4)
+            gl.addLayout(sb, 4, 0, 1, 4)
 
             opt_row = QHBoxLayout()
             opt_row.setSpacing(10)
@@ -2606,13 +2719,13 @@ if _HAS_QT:
             self.chk_ignore_external.setToolTip("默认勾选：外部切换电源方案后自动拉回当前策略目标；取消勾选后手动切其他方案将暂停自动切换。")
             opt_row.addWidget(self.chk_ignore_external)
             opt_row.addStretch(1)
-            gl.addLayout(opt_row, 4, 0, 1, 4)
+            gl.addLayout(opt_row, 5, 0, 1, 4)
 
             tip = QLabel("规则：自上而下匹配首条启用项（午休节能置顶可覆盖交易日高性能）；动键鼠立即切回常规操盘模式，停手达闲置时间再进低功耗。")
             tip.setWordWrap(True)
             tip.setStyleSheet("color:#94a3b8;")
-            gl.addWidget(tip, 5, 0, 1, 4)
-            lay_main.addWidget(g3, 1)
+            gl.addWidget(tip, 6, 0, 1, 4)
+            lay_main.addWidget(g3, 0)
 
             g4 = QGroupBox("④ 双屏节能、独显释放与进程 EcoQoS（方案 B）")
             v4 = QVBoxLayout(g4)
@@ -2734,11 +2847,14 @@ if _HAS_QT:
                 "动键鼠唤醒、到点开盘、取消勾选或退出管理器时立即 NtResumeProcess 毫秒级恢复。\n"
                 "安全硬拦截：xiadan.exe、TK、ATS、人气共振、异动联动、系统/远程/终端进程即使填入白名单也绝不挂起。"
             )
-            hd_susp.addWidget(self.chk_process_suspend)
-            self.edt_process_suspend_names = QLineEdit()
-            self.edt_process_suspend_names.setPlaceholderText("逗号分隔，如: mainfree.exe, TdxW.exe, hexin.exe")
-            self.edt_process_suspend_names.setToolTip("允许挂起的进程名白名单（逗号/分号分隔，不区分大小写）")
-            hd_susp.addWidget(self.edt_process_suspend_names, 1)
+            hd_susp.addWidget(self.chk_process_suspend, 1)
+            self.btn_pick_suspend_procs = QPushButton("📋 选择/检测进程...")
+            self.btn_pick_suspend_procs.setStyleSheet("background:#0f766e;")
+            self.btn_pick_suspend_procs.setToolTip(
+                "打开可视化进程选择与高 CPU 占用检测窗口：实时采样 CPU/内存排序，勾选添加或移除挂起白名单"
+            )
+            self.btn_pick_suspend_procs.clicked.connect(self._open_suspend_whitelist_dialog)
+            hd_susp.addWidget(self.btn_pick_suspend_procs)
             self.btn_reset_suspend_names = QPushButton("↺ 默认")
             self.btn_reset_suspend_names.setFixedWidth(64)
             self.btn_reset_suspend_names.setToolTip("恢复默认闭源行情软件白名单")
@@ -2749,6 +2865,23 @@ if _HAS_QT:
             )
             hd_susp.addWidget(self.btn_reset_suspend_names)
             v4.addLayout(hd_susp)
+
+            hd_susp_list = QHBoxLayout()
+            hd_susp_list.setSpacing(6)
+            lbl_susp_wl = QLabel("挂起白名单:")
+            lbl_susp_wl.setStyleSheet("color:#94a3b8;")
+            hd_susp_list.addWidget(lbl_susp_wl)
+            self.edt_process_suspend_names = QLineEdit()
+            self.edt_process_suspend_names.setMinimumWidth(0)
+            self.edt_process_suspend_names.setPlaceholderText("逗号分隔，如: mainfree.exe, TdxW.exe, hexin.exe（或点右侧「选择/检测进程」）")
+            self.edt_process_suspend_names.setToolTip("允许挂起的进程名白名单（逗号/分号分隔，不区分大小写）")
+            self.edt_process_suspend_names.textChanged.connect(
+                lambda txt: self.edt_process_suspend_names.setToolTip(
+                    f"允许挂起的进程名白名单（不区分大小写）：\n{txt or '（空）'}"
+                )
+            )
+            hd_susp_list.addWidget(self.edt_process_suspend_names, 1)
+            v4.addLayout(hd_susp_list)
 
             hd4 = QHBoxLayout()
             hd4.setSpacing(6)
@@ -2776,11 +2909,20 @@ if _HAS_QT:
             self.lbl_eco_status.setStyleSheet("color:#94a3b8;padding-top:2px;")
             v4.addWidget(self.lbl_eco_status)
             lay_main.addWidget(g4, 0)
+            lay_main.addStretch(1)
 
-            self.tabs.addTab(tab_main, "⚡ 自动切换与双屏节能")
+            self.scroll_main.setWidget(tab_main)
+            self.tabs.addTab(self.scroll_main, "⚡ 自动切换与双屏节能")
 
-            # Tab 2: 低频维护（备份/还原 + 自适应低功耗计划）
+            # Tab 2: 低频维护（备份/还原 + 自适应低功耗计划，同样支持小屏滚动）
+            self.scroll_maint = QScrollArea()
+            self.scroll_maint.setWidgetResizable(True)
+            self.scroll_maint.setFrameShape(QFrame.Shape.NoFrame)
+            self.scroll_maint.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.scroll_maint.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             tab_maint = QWidget()
+            tab_maint.setObjectName("PowerTabMaint")
+            tab_maint.setStyleSheet("QWidget#PowerTabMaint{background:#0f172a;}")
             lay_maint = QVBoxLayout(tab_maint)
             lay_maint.setContentsMargins(10, 10, 10, 10)
             lay_maint.setSpacing(10)
@@ -2840,11 +2982,12 @@ if _HAS_QT:
             v2.addLayout(hb_bat)
             lay_maint.addWidget(g2, 0)
 
-            self.tabs.addTab(tab_maint, "💾 备份还原与低功耗计划")
+            self.scroll_maint.setWidget(tab_maint)
+            self.tabs.addTab(self.scroll_maint, "💾 备份还原与低功耗计划")
 
             self.log_box = QPlainTextEdit()
             self.log_box.setReadOnly(True)
-            self.log_box.setMinimumHeight(90)
+            self.log_box.setMinimumHeight(72)
             self.splitter.addWidget(self.log_box)
             self.splitter.setStretchFactor(0, 4)
             self.splitter.setStretchFactor(1, 1)
@@ -3444,6 +3587,18 @@ if _HAS_QT:
                 new_cfg["use_trade_calendar"] = bool(first_normal.get("skip_holidays", False))
             return new_cfg
 
+        def _open_suspend_whitelist_dialog(self):
+            dlg = SuspendWhitelistDialog(
+                current_names=self.edt_process_suspend_names.text().strip(),
+                parent=self,
+            )
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                new_text = dlg.selected_names_text()
+                self.edt_process_suspend_names.setText(new_text)
+                self._log(
+                    f"📋 已更新挂起白名单（{len(dlg.selected_names())} 项）：{new_text or '（空）'}；请点击「💾 保存并应用」生效"
+                )
+
         def _save(self):
             new_cfg = self._collect_cfg_from_ui()
             if new_cfg["enabled"] and (new_cfg["normal_guid"] == new_cfg["low_guid"] or not new_cfg["low_guid"]):
@@ -3470,6 +3625,413 @@ if _HAS_QT:
             else:
                 self._log("❌ 保存失败")
 
+
+    class SuspendWhitelistDialog(QDialog):
+        """可视化挂起白名单选择器：实时采样运行中进程 CPU%(单核) 与内存占用，按高占用排序勾选。"""
+
+        def __init__(
+            self,
+            current_names: str = "",
+            parent=None,
+            *,
+            sample_fn: Optional[Callable[[str], List[Dict[str, Any]]]] = None,
+            auto_scan: bool = True,
+        ):
+            super().__init__(parent)
+            from .process_eco_controller import (
+                DEFAULT_SUSPEND_WHITELIST,
+                format_suspend_names_list,
+                get_suspend_protect_reason,
+                parse_exclude_names,
+            )
+            self._fmt_names = format_suspend_names_list
+            self._protect_reason = get_suspend_protect_reason
+            self._parse_names = parse_exclude_names
+            self._default_wl = DEFAULT_SUSPEND_WHITELIST
+            self._sample_fn = sample_fn
+            self._rows: List[Dict[str, Any]] = []
+            self._checked_map: Dict[str, str] = {}
+            for seg in str(current_names or "").replace(";", ",").replace("\n", ",").split(","):
+                nm = seg.strip()
+                if nm and not self._protect_reason(nm, ""):
+                    self._checked_map.setdefault(nm.lower(), nm)
+            self._updating_tbl = False
+            self._scan_worker: Optional[_PowerTaskWorker] = None
+
+            self.setWindowTitle("📋 选择挂起白名单进程（实时高占用检测）")
+            self.setMinimumSize(700, 420)
+            self.resize(840, 540)
+            self.setStyleSheet(
+                "QDialog{background:#0f172a;color:#e2e8f0;}QLabel,QCheckBox{color:#e2e8f0;}"
+                "QPushButton{background:#1e40af;color:white;padding:5px 10px;border-radius:4px;}"
+                "QLineEdit{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:3px;padding:4px 8px;}"
+                "QTableWidget{background:#1e293b;color:#e2e8f0;gridline-color:#334155;}"
+                "QHeaderView::section{background:#334155;color:#e2e8f0;padding:4px;border:none;}"
+            )
+            self._build()
+            _attach_dialog_geometry(self, "SuspendWhitelistDialog", 840, 540)
+            if auto_scan:
+                self.start_scan()
+
+        def closeEvent(self, event):
+            saver = getattr(self, "_ppm_geom_saver", None)
+            if saver is not None:
+                try:
+                    saver.save()
+                except Exception:
+                    pass
+            w = self._scan_worker
+            if w is not None and w.isRunning():
+                try:
+                    w.finished_result.disconnect()
+                except Exception:
+                    pass
+            super().closeEvent(event)
+
+        def _build(self):
+            lay = QVBoxLayout(self)
+            lay.setContentsMargins(10, 10, 10, 10)
+            lay.setSpacing(8)
+
+            top1 = QHBoxLayout()
+            top1.setSpacing(6)
+            self.edt_search = QLineEdit()
+            self.edt_search.setPlaceholderText("🔍 搜索进程名（如 TdxW / hexin / mainfree / chrome / xiadan）...")
+            self.edt_search.textChanged.connect(self._render_table)
+            top1.addWidget(self.edt_search, 1)
+            self.btn_detect = QPushButton("🔍 实时检测高占用")
+            self.btn_detect.setStyleSheet("background:#0f766e;")
+            self.btn_detect.setToolTip("后台采样 0.8s 计算每个运行进程的 CPU%(单核) 与内存占用，按高占用从高到低排序")
+            self.btn_detect.clicked.connect(self.start_scan)
+            top1.addWidget(self.btn_detect)
+            self.btn_add_manual = QPushButton("➕ 手动添加...")
+            self.btn_add_manual.clicked.connect(self._on_add_manual)
+            top1.addWidget(self.btn_add_manual)
+            self.btn_reset_def = QPushButton("↺ 恢复默认")
+            self.btn_reset_def.clicked.connect(self._on_reset_default)
+            top1.addWidget(self.btn_reset_def)
+            lay.addLayout(top1)
+
+            top2 = QHBoxLayout()
+            top2.setSpacing(12)
+            self.chk_only_high_or_sel = QCheckBox("仅显示已选 / 高占用(CPU≥0.5% 或 推荐)")
+            self.chk_only_high_or_sel.stateChanged.connect(self._render_table)
+            top2.addWidget(self.chk_only_high_or_sel)
+            self.chk_show_protected = QCheckBox("显示系统/下单受保护进程")
+            self.chk_show_protected.setToolTip("搜索框有关键词时会自动匹配受保护进程，方便核验安全拦截原因")
+            self.chk_show_protected.stateChanged.connect(self._render_table)
+            top2.addWidget(self.chk_show_protected)
+            top2.addStretch(1)
+            lay.addLayout(top2)
+
+            self.tbl_procs = QTableWidget(0, 6)
+            self.tbl_procs.setHorizontalHeaderLabels(["勾选", "进程名", "CPU(%单核)", "内存(MB)", "实例", "状态 / 说明"])
+            self.tbl_procs.verticalHeader().setVisible(False)
+            self.tbl_procs.verticalHeader().setDefaultSectionSize(28)
+            self.tbl_procs.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+            self.tbl_procs.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+            self.tbl_procs.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+            hdr = self.tbl_procs.horizontalHeader()
+            hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+            hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+            hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+            hdr.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+            self.tbl_procs.setColumnWidth(0, 46)
+            self.tbl_procs.setColumnWidth(1, 210)
+            self.tbl_procs.itemChanged.connect(self._on_item_changed)
+            lay.addWidget(self.tbl_procs, 1)
+
+            self.lbl_status = QLabel("提示：点击「实时检测高占用」采样进程 CPU/内存；受保护进程（下单/系统/TK/ATS/异动联动）即使勾选也绝不挂起。")
+            self.lbl_status.setStyleSheet("color:#94a3b8;")
+            self.lbl_status.setWordWrap(True)
+            lay.addWidget(self.lbl_status)
+
+            bot = QHBoxLayout()
+            self.btn_clear = QPushButton("清空勾选")
+            self.btn_clear.setStyleSheet("background:#475569;")
+            self.btn_clear.clicked.connect(self._on_clear_all)
+            bot.addWidget(self.btn_clear)
+            bot.addStretch(1)
+            self.btn_cancel = QPushButton("取消")
+            self.btn_cancel.setStyleSheet("background:#475569;")
+            self.btn_cancel.clicked.connect(self.reject)
+            bot.addWidget(self.btn_cancel)
+            self.btn_ok = QPushButton("✅ 确定应用")
+            self.btn_ok.setStyleSheet("background:#16a34a;")
+            self.btn_ok.clicked.connect(self.accept)
+            bot.addWidget(self.btn_ok)
+            lay.addLayout(bot)
+
+        def selected_names(self) -> List[str]:
+            return [v for _k, v in sorted(self._checked_map.items(), key=lambda kv: kv[0])]
+
+        def selected_names_text(self) -> str:
+            return self._fmt_names(self._checked_map.values())
+
+        def set_rows(self, rows: List[Dict[str, Any]]):
+            self._rows = list(rows or [])
+            self._render_table()
+            self._update_status_summary()
+
+        def start_scan(self):
+            if self._scan_worker is not None and self._scan_worker.isRunning():
+                return
+            self.btn_detect.setEnabled(False)
+            self.lbl_status.setText("⏳ 正在后台采样 0.8s 实时检测高 CPU / 内存占用进程（不阻塞界面）...")
+            cur_wl = self.selected_names_text()
+
+            def _work():
+                if self._sample_fn is not None:
+                    return self._sample_fn(cur_wl)
+                from .process_eco_controller import (
+                    aggregate_processes_for_suspend,
+                    get_suspend_protect_reason,
+                    sample_running_processes_for_suspend,
+                )
+                mon = _ProcessCpuSnapshotMonitor(top_n=1)
+                entries_t0 = mon._collect_nt()
+                if entries_t0 is not None:
+                    t0 = time.monotonic()
+                    time.sleep(0.8)
+                    entries_t1 = mon._collect_nt()
+                    t1 = time.monotonic()
+                    if entries_t1:
+                        # 仅按唯一进程名做一次轻量化路径探测（避开 psutil 双帧全遍历 9s+ 延迟）
+                        exe_by_name: Dict[str, str] = {}
+                        if os.name == "nt":
+                            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+                            k32.OpenProcess.restype = wintypes.HANDLE
+                            k32.QueryFullProcessImageNameW.argtypes = [
+                                wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+                            ]
+                            k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+                            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                            k32.CloseHandle.restype = wintypes.BOOL
+                            buf = ctypes.create_unicode_buffer(520)
+                            for pid, _ct, nm, _cpu, _rss in entries_t1:
+                                nl = nm.lower()
+                                if pid <= 4 or nl in exe_by_name or get_suspend_protect_reason(nm, ""):
+                                    continue
+                                h = k32.OpenProcess(0x1000, False, int(pid))
+                                if h:
+                                    try:
+                                        sz = wintypes.DWORD(len(buf))
+                                        if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                                            exe_by_name[nl] = buf.value
+                                    finally:
+                                        k32.CloseHandle(h)
+                                else:
+                                    exe_by_name[nl] = ""
+                        snap0 = [
+                            {"pid": p, "create_time": ct, "name": nm, "exe": exe_by_name.get(nm.lower(), ""), "cpu_total_s": cpu_s, "rss_mb": rss}
+                            for p, ct, nm, cpu_s, rss in entries_t0
+                        ]
+                        snap1 = [
+                            {"pid": p, "create_time": ct, "name": nm, "exe": exe_by_name.get(nm.lower(), ""), "cpu_total_s": cpu_s, "rss_mb": rss}
+                            for p, ct, nm, cpu_s, rss in entries_t1
+                        ]
+                        return aggregate_processes_for_suspend(
+                            snap0, snap1, max(t1 - t0, 1e-3), whitelist_names=cur_wl
+                        )
+                return sample_running_processes_for_suspend(sample_sec=0.8, whitelist_names=cur_wl)
+
+            worker = _PowerTaskWorker(_work, self)
+
+            def _done(res):
+                self._scan_worker = None
+                self.btn_detect.setEnabled(True)
+                if isinstance(res, tuple) and len(res) == 2 and res[0] == "error":
+                    self.lbl_status.setText(f"❌ 检测失败：{res[1]}")
+                    return
+                if isinstance(res, list):
+                    self.set_rows(res)
+                else:
+                    self.lbl_status.setText("⚠️ 未获取到进程列表")
+
+            worker.finished_result.connect(_done)
+            self._scan_worker = worker
+            worker.start()
+
+        def _update_status_summary(self):
+            running_cnt = sum(1 for r in self._rows if r.get("running"))
+            high_cnt = sum(1 for r in self._rows if r.get("running") and not r.get("protected") and float(r.get("cpu_pct", 0.0)) >= 2.0)
+            sel_cnt = len(self._checked_map)
+            self.lbl_status.setText(
+                f"✅ 检测完成：运行中 {running_cnt} 类进程（其中可挂起高占用 ≥2% 共 {high_cnt} 类） | 当前已勾选 {sel_cnt} 项"
+            )
+
+        def _render_table(self):
+            from PyQt6.QtGui import QColor
+            kw = self.edt_search.text().strip().lower()
+            only_hi = self.chk_only_high_or_sel.isChecked()
+            show_prot = self.chk_show_protected.isChecked() or bool(kw)
+
+            visible: List[Dict[str, Any]] = []
+            seen_keys = set()
+            for r in self._rows:
+                nl = str(r.get("name_lower") or str(r.get("name") or "").lower())
+                if not nl:
+                    continue
+                seen_keys.add(nl)
+                prot = bool(r.get("protected"))
+                is_sel = (nl in self._checked_map) and not prot
+                if kw and kw not in nl and kw not in str(r.get("exe") or "").lower():
+                    continue
+                if prot and not show_prot:
+                    continue
+                if only_hi and not (is_sel or (not prot and (float(r.get("cpu_pct", 0.0)) >= 0.5 or r.get("is_default")))):
+                    continue
+                visible.append(r)
+
+            # 补充手动添加或当前已勾选但不在采样列表中的条目
+            for nl, disp in self._checked_map.items():
+                if nl in seen_keys:
+                    continue
+                if kw and kw not in nl:
+                    continue
+                reason = self._protect_reason(disp, "")
+                visible.append({
+                    "name": disp,
+                    "name_lower": nl,
+                    "cpu_pct": 0.0,
+                    "rss_mb": 0.0,
+                    "pid_count": 0,
+                    "running": False,
+                    "whitelisted": True,
+                    "is_default": nl in self._parse_names(self._default_wl),
+                    "protected": bool(reason),
+                    "protect_reason": reason,
+                    "exe": "",
+                })
+
+            self._updating_tbl = True
+            try:
+                self.tbl_procs.setRowCount(0)
+                c_gray = QColor("#64748b")
+                c_amber = QColor("#fbbf24")
+                c_red = QColor("#f87171")
+                c_green = QColor("#4ade80")
+                for r in visible:
+                    row = self.tbl_procs.rowCount()
+                    self.tbl_procs.insertRow(row)
+                    nm = str(r.get("name") or "")
+                    nl = str(r.get("name_lower") or nm.lower())
+                    prot = bool(r.get("protected"))
+                    running = bool(r.get("running"))
+                    cpu = float(r.get("cpu_pct") or 0.0)
+                    rss = float(r.get("rss_mb") or 0.0)
+                    cnt = int(r.get("pid_count") or 0)
+
+                    chk = QTableWidgetItem("")
+                    chk.setData(Qt.ItemDataRole.UserRole, nm)
+                    if prot:
+                        chk.setFlags(Qt.ItemFlag.ItemIsSelectable)
+                        chk.setCheckState(Qt.CheckState.Unchecked)
+                    else:
+                        chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+                        chk.setCheckState(Qt.CheckState.Checked if nl in self._checked_map else Qt.CheckState.Unchecked)
+                    self.tbl_procs.setItem(row, 0, chk)
+
+                    it_nm = QTableWidgetItem(nm)
+                    if r.get("exe"):
+                        it_nm.setToolTip(str(r["exe"]))
+                    it_cpu = QTableWidgetItem(f"{cpu:.1f}" if running else "-")
+                    it_cpu.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    it_rss = QTableWidgetItem(f"{rss:.0f}" if running else "-")
+                    it_rss.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                    it_cnt = QTableWidgetItem(str(cnt) if running else "-")
+                    it_cnt.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                    tags: List[str] = []
+                    if prot:
+                        tags.append(f"🛡️ {r.get('protect_reason') or '受保护（禁挂起）'}")
+                    else:
+                        if r.get("is_default"):
+                            tags.append("⭐ 推荐")
+                        if not running:
+                            tags.append("⚪ 未运行（已加入白名单）")
+                        elif cpu >= 10.0:
+                            tags.append("🔥 高占用")
+                        elif cpu >= 2.0:
+                            tags.append("⚠️ 较高占用")
+                        else:
+                            tags.append("可挂起")
+                    it_st = QTableWidgetItem(" · ".join(tags))
+
+                    for cell in (it_nm, it_cpu, it_rss, it_cnt, it_st):
+                        cell.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
+                        if prot:
+                            cell.setForeground(c_gray)
+
+                    if not prot and running:
+                        if cpu >= 10.0:
+                            it_cpu.setForeground(c_red)
+                        elif cpu >= 2.0:
+                            it_cpu.setForeground(c_amber)
+                        elif nl in self._checked_map:
+                            it_st.setForeground(c_green)
+
+                    self.tbl_procs.setItem(row, 1, it_nm)
+                    self.tbl_procs.setItem(row, 2, it_cpu)
+                    self.tbl_procs.setItem(row, 3, it_rss)
+                    self.tbl_procs.setItem(row, 4, it_cnt)
+                    self.tbl_procs.setItem(row, 5, it_st)
+            finally:
+                self._updating_tbl = False
+
+        def _on_item_changed(self, item: QTableWidgetItem):
+            if self._updating_tbl or item.column() != 0:
+                return
+            nm = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
+            if not nm:
+                return
+            nl = nm.lower()
+            if self._protect_reason(nm, ""):
+                self._checked_map.pop(nl, None)
+                return
+            if item.checkState() == Qt.CheckState.Checked:
+                self._checked_map[nl] = nm
+            else:
+                self._checked_map.pop(nl, None)
+            self._update_status_summary()
+
+        def _on_add_manual(self):
+            txt, ok = QInputDialog.getText(self, "手动添加进程名", "输入进程名（多个可用逗号分隔，如 foo.exe）：")
+            if not ok or not txt.strip():
+                return
+            blocked: List[str] = []
+            added = 0
+            for seg in txt.replace(";", ",").split(","):
+                nm = seg.strip()
+                if not nm:
+                    continue
+                if self._protect_reason(nm, ""):
+                    blocked.append(nm)
+                    continue
+                self._checked_map[nm.lower()] = nm
+                added += 1
+            self._render_table()
+            msg = f"➕ 已勾选 {added} 项"
+            if blocked:
+                msg += f"；已拦截受保护进程：{', '.join(blocked)}"
+            self.lbl_status.setText(msg)
+
+        def _on_reset_default(self):
+            self._checked_map.clear()
+            for seg in self._default_wl.split(","):
+                nm = seg.strip()
+                if nm:
+                    self._checked_map[nm.lower()] = nm
+            self._render_table()
+            self._update_status_summary()
+
+        def _on_clear_all(self):
+            self._checked_map.clear()
+            self._render_table()
+            self._update_status_summary()
 
     class GpuPreferenceManagerDialog(QDialog):
         """第 0 层：软件核显/独显偏好可视化管理弹窗（直读/直写 HKCU UserGpuPreferences，免 UAC）。"""

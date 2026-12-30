@@ -436,3 +436,156 @@ def test_power_plan_worker_suspend_delay_and_instant_resume():
         now["t"] = 180.0
         w.tick(night)
         assert events == [("enter", "mainfree.exe, TdxW.exe"), ("resume", "wake")]
+
+
+def test_sample_running_processes_for_suspend_aggregation_and_protection():
+    snaps = [
+        [
+            {"pid": 10, "create_time": 1.0, "name": "TdxW.exe", "exe": r"D:\TDX\TdxW.exe", "cpu_total_s": 10.0, "rss_mb": 300.0},
+            {"pid": 11, "create_time": 1.0, "name": "chrome.exe", "exe": r"C:\Program Files\Chrome\chrome.exe", "cpu_total_s": 5.0, "rss_mb": 200.0},
+            {"pid": 12, "create_time": 1.0, "name": "chrome.exe", "exe": r"C:\Program Files\Chrome\chrome.exe", "cpu_total_s": 8.0, "rss_mb": 400.0},
+            {"pid": 13, "create_time": 1.0, "name": "xiadan.exe", "exe": r"D:\THS\xiadan.exe", "cpu_total_s": 2.0, "rss_mb": 150.0},
+            {"pid": 14, "create_time": 1.0, "name": "explorer.exe", "exe": r"C:\Windows\explorer.exe", "cpu_total_s": 1.0, "rss_mb": 120.0},
+            {"pid": 15, "create_time": 1.0, "name": "syshelper.exe", "exe": r"C:\Windows\System32\syshelper.exe", "cpu_total_s": 0.5, "rss_mb": 30.0},
+        ],
+        [
+            {"pid": 10, "create_time": 1.0, "name": "TdxW.exe", "exe": r"D:\TDX\TdxW.exe", "cpu_total_s": 10.08, "rss_mb": 320.0},
+            {"pid": 11, "create_time": 1.0, "name": "chrome.exe", "exe": r"C:\Program Files\Chrome\chrome.exe", "cpu_total_s": 5.10, "rss_mb": 220.0},
+            {"pid": 12, "create_time": 1.0, "name": "chrome.exe", "exe": r"C:\Program Files\Chrome\chrome.exe", "cpu_total_s": 8.14, "rss_mb": 430.0},
+            {"pid": 13, "create_time": 1.0, "name": "xiadan.exe", "exe": r"D:\THS\xiadan.exe", "cpu_total_s": 2.05, "rss_mb": 155.0},
+            {"pid": 14, "create_time": 1.0, "name": "explorer.exe", "exe": r"C:\Windows\explorer.exe", "cpu_total_s": 1.01, "rss_mb": 125.0},
+            {"pid": 15, "create_time": 1.0, "name": "syshelper.exe", "exe": r"C:\Windows\System32\syshelper.exe", "cpu_total_s": 0.51, "rss_mb": 31.0},
+        ],
+    ]
+    ts = iter([100.0, 101.0])
+    idx = {"i": 0}
+
+    def _collect():
+        data = snaps[idx["i"]]
+        idx["i"] += 1
+        return data
+
+    rows = pec.sample_running_processes_for_suspend(
+        sample_sec=1.0,
+        whitelist_names="TdxW.exe, mainfree.exe",
+        collect_fn=_collect,
+        sleep_fn=lambda _s: None,
+        clock_fn=lambda: next(ts),
+        self_pids={9999},
+    )
+    by_name = {r["name_lower"]: r for r in rows}
+
+    # 非保护运行中进程按 CPU 降序排在最前
+    assert [r["name_lower"] for r in rows[:2]] == ["chrome.exe", "tdxw.exe"]
+    assert by_name["chrome.exe"]["cpu_pct"] == 24.0
+    assert by_name["chrome.exe"]["rss_mb"] == 650.0
+    assert by_name["chrome.exe"]["pid_count"] == 2
+    assert by_name["chrome.exe"]["protected"] is False
+    assert by_name["tdxw.exe"]["cpu_pct"] == 8.0
+    assert by_name["tdxw.exe"]["whitelisted"] is True
+    assert by_name["tdxw.exe"]["is_default"] is True
+
+    # 白名单中未运行进程保留并标记 running=False
+    assert by_name["mainfree.exe"]["running"] is False
+    assert by_name["mainfree.exe"]["whitelisted"] is True
+
+    # 受保护进程严格标记 protected=True
+    assert by_name["xiadan.exe"]["protected"] is True
+    assert by_name["explorer.exe"]["protected"] is True
+    assert by_name["syshelper.exe"]["protected"] is True
+
+
+def test_power_plan_dialog_scroll_area_and_suspend_whitelist_dialog(monkeypatch):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QApplication, QScrollArea
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    with tempfile.TemporaryDirectory() as td:
+        dpath = Path(td)
+        monkeypatch.setattr(ppm.PowerPlanStore, "data_dir", classmethod(lambda cls: dpath))
+        monkeypatch.setattr(
+            ppm, "list_plans",
+            lambda: [{"guid": "g-norm", "name": "平衡", "active": True}, {"guid": "g-low", "name": "管理器-低功耗闲置", "active": False}],
+        )
+        monkeypatch.setattr(ppm, "list_backups", lambda: [])
+        monkeypatch.setattr(ppm, "get_active_scheme_guid", lambda: "g-norm")
+        monkeypatch.setattr(ppm, "get_conservation_mode", lambda: {"supported": False, "enabled": False, "reason": "test"})
+
+        # 1. SuspendWhitelistDialog: 保护拦截、搜索、勾选与结果导出
+        dlg = ppm.SuspendWhitelistDialog(
+            current_names="TdxW.exe, xiadan.exe, mainfree.exe",
+            auto_scan=False,
+        )
+        # 初始化时自动剔除受保护进程 xiadan.exe
+        assert "xiadan.exe" not in dlg.selected_names_text().lower()
+        dlg.set_rows([
+            {
+                "name": "chrome.exe", "name_lower": "chrome.exe", "cpu_pct": 18.5, "rss_mb": 640.0,
+                "pid_count": 5, "running": True, "whitelisted": False, "is_default": False,
+                "protected": False, "protect_reason": "", "exe": r"C:\Chrome\chrome.exe",
+            },
+            {
+                "name": "TdxW.exe", "name_lower": "tdxw.exe", "cpu_pct": 7.2, "rss_mb": 310.0,
+                "pid_count": 1, "running": True, "whitelisted": True, "is_default": True,
+                "protected": False, "protect_reason": "", "exe": r"D:\TDX\TdxW.exe",
+            },
+            {
+                "name": "xiadan.exe", "name_lower": "xiadan.exe", "cpu_pct": 1.0, "rss_mb": 120.0,
+                "pid_count": 1, "running": True, "whitelisted": False, "is_default": False,
+                "protected": True, "protect_reason": "交易/量化/工具核心保护", "exe": r"D:\THS\xiadan.exe",
+            },
+        ])
+        # 默认隐藏受保护进程，仅显示 chrome / TdxW / mainfree(未运行)
+        shown_names = [dlg.tbl_procs.item(r, 1).text() for r in range(dlg.tbl_procs.rowCount())]
+        assert "chrome.exe" in shown_names
+        assert "TdxW.exe" in shown_names
+        assert "xiadan.exe" not in shown_names
+
+        # 搜索 xiadan 自动显现且复选框禁用
+        dlg.edt_search.setText("xiadan")
+        assert dlg.tbl_procs.rowCount() == 1
+        assert dlg.tbl_procs.item(0, 1).text() == "xiadan.exe"
+        assert not (dlg.tbl_procs.item(0, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable)
+
+        # 清空搜索并勾选 chrome.exe（第 0 行）
+        dlg.edt_search.setText("")
+        dlg.tbl_procs.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        selected = dlg.selected_names_text().lower()
+        assert "chrome.exe" in selected
+        assert "tdxw.exe" in selected
+        assert "mainfree.exe" in selected
+        dlg.close()
+
+        # 2. PowerPlanDialog: 双 Tab 均包裹 QScrollArea，矮窗口缩放不挤压且含选择器按钮
+        ppd = ppm.PowerPlanDialog(worker=None)
+        assert isinstance(ppd.scroll_main, QScrollArea)
+        assert isinstance(ppd.scroll_maint, QScrollArea)
+        assert ppd.scroll_main.widgetResizable() is True
+        assert ppd.scroll_maint.widgetResizable() is True
+        assert ppd.btn_pick_suspend_procs is not None
+        assert ppd.minimumHeight() <= 460
+        ppd.resize(760, 440)
+        ppd.show()
+        app.processEvents()
+        assert ppd.tbl_schedules.height() >= 120
+        assert ppd.tbl_schedules_handle is not None
+        assert ppd.tbl_schedules_handle.cursor().shape() == Qt.CursorShape.SizeVerCursor
+
+        # 手动调整策略表高度并持久化，重开弹窗自动恢复
+        ppd._apply_schedule_table_height(210, persist=True)
+        assert ppd.tbl_schedules.height() == 210
+        ppd.close()
+
+        ppd2 = ppm.PowerPlanDialog(worker=None)
+        assert ppd2.tbl_schedules.height() == 210
+        # 边界钳制 [80, 560]
+        ppd2._apply_schedule_table_height(10, persist=False)
+        assert ppd2.tbl_schedules.height() == 80
+        ppd2._apply_schedule_table_height(999, persist=False)
+        assert ppd2.tbl_schedules.height() == 560
+        # 双击自动贴合当前行数并持久化
+        ppd2._autofit_schedule_table_height()
+        assert 80 <= ppd2.tbl_schedules.height() <= 320
+        ppd2.close()

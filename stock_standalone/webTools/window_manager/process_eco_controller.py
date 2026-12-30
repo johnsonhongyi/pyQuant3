@@ -102,7 +102,38 @@ DEFAULT_SUSPEND_WHITELIST: str = (
 )
 
 # 绝对禁挂起黑名单：即使误写入白名单也绝不挂起（系统、远程、编译器、交易下单与本地量化端）
-SUSPEND_NEVER_NAMES: frozenset[str] = PROTECTED_PROCESS_NAMES | frozenset({
+_EXTRA_SYSTEM_NEVER_SUSPEND: frozenset[str] = frozenset({
+    "system",
+    "registry",
+    "memory compression",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "services.exe",
+    "lsass.exe",
+    "lsm.exe",
+    "svchost.exe",
+    "winlogon.exe",
+    "fontdrvhost.exe",
+    "sihost.exe",
+    "taskhostw.exe",
+    "runtimebroker.exe",
+    "dllhost.exe",
+    "wudfhost.exe",
+    "spoolsv.exe",
+    "wlanext.exe",
+    "dashost.exe",
+    "unsecapp.exe",
+    "wmiprvse.exe",
+    "sgrmbroker.exe",
+    "aggregatorhost.exe",
+    "smartscreen.exe",
+    "shellexperiencehost.exe",
+    "applicationframehost.exe",
+    "systemsettings.exe",
+})
+
+SUSPEND_NEVER_NAMES: frozenset[str] = PROTECTED_PROCESS_NAMES | _EXTRA_SYSTEM_NEVER_SUSPEND | frozenset({
     "xiadan.exe",
     "instock_monitortk_nuita.exe",
     "ats_terminal_nuitka.exe",
@@ -894,3 +925,246 @@ class ProcessSuspendController:
         if stats["resumed"] > 0:
             self._log(f"♻️ [进程挂起] 启动自愈：已恢复上次残留挂起的 {stats['resumed']} 个进程")
         return stats["resumed"]
+
+
+# ==============================================================================
+# 运行中进程 CPU / 内存聚合检测（供可视化白名单选择弹窗使用）
+# ==============================================================================
+_TRADE_PROTECTED_NAMES: frozenset[str] = frozenset({
+    "xiadan.exe",
+    "instock_monitortk_nuita.exe",
+    "ats_terminal_nuitka.exe",
+    "人气共振2.22.exe",
+    "异动联动.exe",
+    "python.exe",
+    "pythonw.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "windowsterminal.exe",
+    "antigravity.exe",
+    "weixin.exe",
+    "wechatappex.exe",
+})
+
+
+def format_suspend_names_list(names: Iterable[str]) -> str:
+    """去重（不区分大小写，保留首次出现的大小写与顺序）并拼接为逗号分隔字符串。"""
+    seen: Set[str] = set()
+    ordered: List[str] = []
+    for raw in names:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        nl = text.lower()
+        if nl in seen:
+            continue
+        seen.add(nl)
+        ordered.append(text)
+    return ", ".join(ordered)
+
+
+def get_suspend_protect_reason(name: str, exe: str = "") -> str:
+    """返回不可挂起的保护原因；若允许挂起则返回空字符串。"""
+    nl = str(name or "").strip().lower()
+    if not nl:
+        return "无效进程名"
+    if nl in _TRADE_PROTECTED_NAMES:
+        return "交易/量化/工具核心保护"
+    if nl in SUSPEND_NEVER_NAMES:
+        return "系统/远程/编译安全保护"
+    exe_norm = str(exe or "").strip().lower().replace("/", "\\")
+    if exe_norm.startswith("c:\\windows\\"):
+        return "Windows 系统目录保护"
+    return ""
+
+
+def _default_collect_proc_stats_psutil() -> List[Dict[str, Any]]:
+    """通过 psutil 采集单帧进程快照（PID、名称、路径、create_time、累计CPU秒、RSS MB）。"""
+    rows: List[Dict[str, Any]] = []
+    try:
+        import psutil
+    except Exception:
+        return rows
+    try:
+        for proc in psutil.process_iter(["pid", "name", "exe", "create_time", "cpu_times", "memory_info"]):
+            try:
+                info = proc.info
+                pid = int(info.get("pid") or 0)
+                if pid <= 4:
+                    continue
+                nm = str(info.get("name") or "").strip()
+                if not nm:
+                    continue
+                ct = float(info.get("create_time") or 0.0)
+                cpu_t = info.get("cpu_times")
+                total_s = (
+                    float(getattr(cpu_t, "user", 0.0) or 0.0)
+                    + float(getattr(cpu_t, "system", 0.0) or 0.0)
+                ) if cpu_t is not None else 0.0
+                mem = info.get("memory_info")
+                rss_mb = (
+                    float(getattr(mem, "rss", 0.0) or 0.0) / (1024.0 * 1024.0)
+                ) if mem is not None else 0.0
+                rows.append({
+                    "pid": pid,
+                    "create_time": ct,
+                    "name": nm,
+                    "exe": str(info.get("exe") or ""),
+                    "cpu_total_s": total_s,
+                    "rss_mb": rss_mb,
+                })
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return rows
+
+
+def aggregate_processes_for_suspend(
+    snap_t0: Iterable[Dict[str, Any]],
+    snap_t1: Iterable[Dict[str, Any]],
+    elapsed_sec: float,
+    *,
+    whitelist_names: Any = "",
+    self_pids: Optional[Set[int]] = None,
+) -> List[Dict[str, Any]]:
+    """根据两帧进程快照按进程名聚合 CPU%(单核口径)、RSS 内存与实例数，并标记保护/白名单/推荐状态。"""
+    wl_set = parse_exclude_names(whitelist_names)
+    wl_display: Dict[str, str] = {}
+    for seg in str(whitelist_names or "").replace(";", ",").replace("\n", ",").split(","):
+        cleaned = seg.strip()
+        if cleaned:
+            wl_display.setdefault(cleaned.lower(), cleaned)
+
+    default_set = parse_exclude_names(DEFAULT_SUSPEND_WHITELIST)
+    own_pids = {int(p) for p in self_pids} if self_pids is not None else {os.getpid(), os.getppid()}
+
+    t0_map: Dict[tuple[int, float], float] = {}
+    for r in snap_t0:
+        try:
+            pid = int(r.get("pid") or 0)
+            if pid <= 4:
+                continue
+            ct = float(r.get("create_time") or 0.0)
+            t0_map[(pid, ct)] = float(r.get("cpu_total_s") or 0.0)
+        except Exception:
+            continue
+
+    dt = max(float(elapsed_sec or 0.0), 1e-3)
+    grouped: Dict[str, Dict[str, Any]] = {}
+
+    for r in snap_t1:
+        try:
+            pid = int(r.get("pid") or 0)
+            if pid <= 4:
+                continue
+            name = str(r.get("name") or "").strip()
+            if not name:
+                continue
+            nl = name.lower()
+            ct = float(r.get("create_time") or 0.0)
+            exe = str(r.get("exe") or "")
+            total_s = float(r.get("cpu_total_s") or 0.0)
+            rss_mb = float(r.get("rss_mb") or 0.0)
+
+            prev_s = t0_map.get((pid, ct))
+            if prev_s is not None and total_s >= prev_s:
+                cpu_pct = ((total_s - prev_s) / dt) * 100.0
+            else:
+                cpu_pct = 0.0
+
+            reason = get_suspend_protect_reason(name, exe)
+            if not reason and pid in own_pids:
+                reason = "当前管理器进程保护"
+
+            bucket = grouped.get(nl)
+            if bucket is None:
+                bucket = {
+                    "name": name,
+                    "name_lower": nl,
+                    "cpu_pct": 0.0,
+                    "rss_mb": 0.0,
+                    "pid_count": 0,
+                    "running": True,
+                    "whitelisted": nl in wl_set,
+                    "is_default": nl in default_set,
+                    "protected": bool(reason),
+                    "protect_reason": reason,
+                    "exe": exe,
+                }
+                grouped[nl] = bucket
+            bucket["cpu_pct"] += max(0.0, cpu_pct)
+            bucket["rss_mb"] += max(0.0, rss_mb)
+            bucket["pid_count"] += 1
+            if reason and not bucket["protected"]:
+                bucket["protected"] = True
+                bucket["protect_reason"] = reason
+            if exe and not bucket["exe"]:
+                bucket["exe"] = exe
+        except Exception:
+            continue
+
+    # 补充白名单中当前未运行的进程，避免打开弹窗应用时误丢已配置项
+    for nl, disp in wl_display.items():
+        if nl not in grouped:
+            reason = get_suspend_protect_reason(disp, "")
+            grouped[nl] = {
+                "name": disp,
+                "name_lower": nl,
+                "cpu_pct": 0.0,
+                "rss_mb": 0.0,
+                "pid_count": 0,
+                "running": False,
+                "whitelisted": True,
+                "is_default": nl in default_set,
+                "protected": bool(reason),
+                "protect_reason": reason,
+                "exe": "",
+            }
+
+    out = list(grouped.values())
+    for item in out:
+        item["cpu_pct"] = round(float(item["cpu_pct"]), 2)
+        item["rss_mb"] = round(float(item["rss_mb"]), 1)
+
+    out.sort(
+        key=lambda x: (
+            0 if x["running"] else 1,
+            0 if not x["protected"] else 1,
+            -float(x["cpu_pct"]),
+            -float(x["rss_mb"]),
+            x["name_lower"],
+        )
+    )
+    return out
+
+
+def sample_running_processes_for_suspend(
+    sample_sec: float = 0.8,
+    *,
+    whitelist_names: Any = "",
+    collect_fn: Optional[Callable[[], Iterable[Dict[str, Any]]]] = None,
+    sleep_fn: Optional[Callable[[float], None]] = None,
+    clock_fn: Optional[Callable[[], float]] = None,
+    self_pids: Optional[Set[int]] = None,
+) -> List[Dict[str, Any]]:
+    """采样两次计算进程 CPU%(单核口径) 与内存占用，返回可供挂起白名单 UI 勾选的聚合列表。"""
+    collector = collect_fn or _default_collect_proc_stats_psutil
+    sleeper = sleep_fn or time.sleep
+    clocker = clock_fn or time.monotonic
+
+    t0 = clocker()
+    snap_t0 = list(collector())
+    wait_s = max(0.05, float(sample_sec))
+    sleeper(wait_s)
+    t1 = clocker()
+    snap_t1 = list(collector())
+    elapsed = max(t1 - t0, 1e-3)
+    return aggregate_processes_for_suspend(
+        snap_t0,
+        snap_t1,
+        elapsed,
+        whitelist_names=whitelist_names,
+        self_pids=self_pids,
+    )
