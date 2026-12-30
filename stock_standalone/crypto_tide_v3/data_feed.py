@@ -26,9 +26,11 @@ import math
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 import numpy as np
 import requests
+from requests.adapters import HTTPAdapter
 
 log = logging.getLogger("crypto_tide_v3.data_feed")
 
@@ -262,9 +264,10 @@ def _default_proxy_provider() -> Dict[str, Any]:
 
 
 class AdaptiveRouteSession:
-    """智能代理/直连自适应 HTTP Session，代理离线时自动熔断 120s 并无缝切换直连。"""
+    """智能代理/直连自适应 HTTP Session，线程独立连接池 + 主机级冷却 + 连续读超时去重熔断。"""
 
     PROXY_COOLDOWN_SEC = 120.0
+    READ_TIMEOUT_TRIP_THRESHOLD = 2
 
     def __init__(
         self,
@@ -278,21 +281,89 @@ class AdaptiveRouteSession:
         if self.network_mode not in ("auto", "proxy", "direct"):
             self.network_mode = "auto"
         self._proxy_provider = proxy_provider or _default_proxy_provider
-        self._session = session or requests.Session()
-        self._session.trust_env = False
+        self._injected_session: Optional[requests.Session] = session
+        if self._injected_session is not None:
+            self._injected_session.trust_env = False
+        self._tls = threading.local()
         self._proxy_breaker_until: float = 0.0
+        self._proxy_read_timeout_streak: int = 0
+        self._host_cooldown_until: Dict[Tuple[str, str], float] = {}
         self.last_route: str = "direct"
         self.last_proxy_error: str = ""
+
+    def _get_session(self) -> requests.Session:
+        if self._injected_session is not None:
+            return self._injected_session
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.trust_env = False
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+            sess.mount("http://", adapter)
+            sess.mount("https://", adapter)
+            self._tls.session = sess
+        return sess
+
+    @staticmethod
+    def _host_of(url_or_base: str) -> str:
+        s = str(url_or_base or "").strip()
+        if not s:
+            return ""
+        parsed = urlparse(s if "://" in s else f"https://{s}")
+        return (parsed.hostname or s).lower()
+
+    def is_host_cooled(self, url_or_base: str) -> bool:
+        host = self._host_of(url_or_base)
+        if not host:
+            return False
+        now = time.time()
+        with self._lock:
+            until = self._host_cooldown_until.get((self.network_mode, host), 0.0)
+            if until <= now:
+                self._host_cooldown_until.pop((self.network_mode, host), None)
+                return False
+            return True
+
+    def mark_host_error(self, url_or_base: str, exc: Exception) -> None:
+        host = self._host_of(url_or_base)
+        if not host:
+            return
+        ttl = 30.0
+        if isinstance(exc, requests.exceptions.HTTPError):
+            resp = getattr(exc, "response", None)
+            code = int(getattr(resp, "status_code", 0) or 0)
+            if code in (451, 403):
+                ttl = 600.0
+            elif code in (429, 418):
+                ttl = 120.0
+            else:
+                ttl = 20.0
+        with self._lock:
+            self._host_cooldown_until[(self.network_mode, host)] = max(
+                self._host_cooldown_until.get((self.network_mode, host), 0.0),
+                time.time() + ttl,
+            )
+
+    def mark_host_ok(self, url_or_base: str) -> None:
+        host = self._host_of(url_or_base)
+        if not host:
+            return
+        with self._lock:
+            self._host_cooldown_until.pop((self.network_mode, host), None)
 
     def set_network_mode(self, mode: str) -> None:
         m = str(mode or "auto").lower()
         if m in ("auto", "proxy", "direct"):
             with self._lock:
                 self.network_mode = m
+                self._proxy_read_timeout_streak = 0
+                self._host_cooldown_until.clear()
 
     def reset_route_health(self) -> None:
         with self._lock:
             self._proxy_breaker_until = 0.0
+            self._proxy_read_timeout_streak = 0
+            self._host_cooldown_until.clear()
             self.last_proxy_error = ""
 
     def get_route_status(self) -> Dict[str, Any]:
@@ -300,11 +371,16 @@ class AdaptiveRouteSession:
             cfg = self._proxy_provider() or {}
             now = time.time()
             breaker_left = max(0.0, self._proxy_breaker_until - now)
+            cooled = sorted({
+                h for (m, h), until in self._host_cooldown_until.items()
+                if m == self.network_mode and until > now
+            })
             return {
                 "network_mode": self.network_mode,
                 "proxy_configured": bool(cfg.get("enabled") and cfg.get("proxy_url")),
                 "proxy_url": str(cfg.get("proxy_url", "") or ""),
                 "proxy_breaker_remaining_sec": round(breaker_left, 1),
+                "cooled_hosts": cooled,
                 "last_route": self.last_route,
                 "last_proxy_error": self.last_proxy_error,
             }
@@ -314,7 +390,7 @@ class AdaptiveRouteSession:
         url: str,
         *,
         params: Optional[Dict[str, Any]] = None,
-        timeout: Tuple[float, float] = (2.5, 5.0),
+        timeout: Tuple[float, float] = (2.5, 8.0),
     ) -> Tuple[Any, str]:
         """发起 GET JSON 请求，返回 `(parsed_json, route_used)`。"""
         with self._lock:
@@ -341,11 +417,12 @@ class AdaptiveRouteSession:
             else:
                 routes = [("direct", None)]
 
+        sess = self._get_session()
         last_exc: Optional[Exception] = None
         for route_name, prx in routes:
             req_timeout = (2.5, timeout[1]) if (route_name == "proxy" and mode == "auto") else timeout
             try:
-                resp = self._session.get(
+                resp = sess.get(
                     url,
                     params=params,
                     headers=_DEFAULT_HEADERS,
@@ -357,22 +434,46 @@ class AdaptiveRouteSession:
                 with self._lock:
                     self.last_route = route_name
                     if route_name == "proxy":
+                        self._proxy_read_timeout_streak = 0
                         self._proxy_breaker_until = 0.0
                         self.last_proxy_error = ""
                 return data, route_name
+            except requests.exceptions.ReadTimeout as exc:
+                last_exc = exc
+                if route_name == "proxy" and mode == "auto":
+                    err_s = f"{type(exc).__name__}: {str(exc)[:120]}"
+                    should_warn = False
+                    with self._lock:
+                        self._proxy_read_timeout_streak += 1
+                        self.last_proxy_error = err_s
+                        streak = self._proxy_read_timeout_streak
+                        if streak >= self.READ_TIMEOUT_TRIP_THRESHOLD:
+                            already_tripped = time.time() < self._proxy_breaker_until
+                            self._proxy_breaker_until = time.time() + self.PROXY_COOLDOWN_SEC
+                            self._proxy_read_timeout_streak = 0
+                            should_warn = not already_tripped
+                    if should_warn:
+                        log.warning("代理连续 %d 次读超时 (%s)，自动熔断 %.0fs 并切换直连", streak, err_s, self.PROXY_COOLDOWN_SEC)
+                    else:
+                        log.debug("代理单次读超时 (%d/%d): %s，本次临时降级直连", streak, self.READ_TIMEOUT_TRIP_THRESHOLD, err_s)
+                    continue
+                raise
             except (
                 requests.exceptions.ProxyError,
                 requests.exceptions.ConnectTimeout,
                 requests.exceptions.ConnectionError,
                 requests.exceptions.SSLError,
-                requests.exceptions.ReadTimeout,
             ) as exc:
                 last_exc = exc
                 if route_name == "proxy" and mode == "auto":
+                    err_s = f"{type(exc).__name__}: {str(exc)[:120]}"
                     with self._lock:
+                        already_tripped = time.time() < self._proxy_breaker_until
                         self._proxy_breaker_until = time.time() + self.PROXY_COOLDOWN_SEC
-                        self.last_proxy_error = f"{type(exc).__name__}: {str(exc)[:120]}"
-                    log.warning("代理不可用 (%s)，自动熔断 %.0fs 并切换直连", self.last_proxy_error, self.PROXY_COOLDOWN_SEC)
+                        self._proxy_read_timeout_streak = 0
+                        self.last_proxy_error = err_s
+                    if not already_tripped:
+                        log.warning("代理不可用 (%s)，自动熔断 %.0fs 并切换直连", err_s, self.PROXY_COOLDOWN_SEC)
                     continue
                 raise
             except requests.exceptions.HTTPError:
@@ -385,10 +486,15 @@ class AdaptiveRouteSession:
 
 
 class CryptoDataFeed:
-    """24×7 多源加密行情客户端（Binance 主源 + Gate.io / HTX / Yahoo Finance 自动容错）。"""
+    """24×7 多源加密行情客户端（Binance 集群主源 + Gate.io / HTX / Yahoo Finance 自动容错）。"""
 
     BINANCE_BASE = "https://api.binance.com"
     BINANCE_DATA_BASE = "https://data-api.binance.vision"
+    BINANCE_ENDPOINTS: Tuple[Tuple[str, str], ...] = (
+        ("binance_data", "https://data-api.binance.vision"),
+        ("binance", "https://api.binance.com"),
+        ("binance_api3", "https://api3.binance.com"),
+    )
     GATE_BASE = "https://api.gateio.ws"
     HTX_BASE = "https://api.huobi.pro"
     YAHOO_BASE = "https://query1.finance.yahoo.com"
@@ -447,14 +553,17 @@ class CryptoDataFeed:
                 "fetch_ts": time.time(),
             }
 
-        # 1. Binance 主源 + data-api.binance.vision 快备源（单次 HTTP 请求拿全池）
-        err_b = ""
-        for src_name, base_url in (("binance", self.BINANCE_BASE), ("binance_data", self.BINANCE_DATA_BASE)):
+        # 1. Binance 官方集群（优先无地理限制的 data-api.binance.vision，单次 HTTP 请求拿全池）
+        b_errs: List[str] = []
+        b_candidates = [(n, u) for n, u in self.BINANCE_ENDPOINTS if not self.router.is_host_cooled(u)]
+        if not b_candidates:
+            b_candidates = [self.BINANCE_ENDPOINTS[0]]
+        for src_name, base_url in b_candidates:
             try:
                 payload, route = self.router.get_json(
                     f"{base_url}/api/v3/ticker/24hr",
                     params={"symbols": json.dumps(syms, separators=(",", ":"))},
-                    timeout=(2.5, 5.0),
+                    timeout=(2.5, 8.0),
                 )
                 tickers: Dict[str, Dict[str, float]] = {}
                 if isinstance(payload, list):
@@ -471,6 +580,7 @@ class CryptoDataFeed:
                                 "quote_vol_24h": float(item.get("quoteVolume", 0.0) or 0.0),
                             }
                 if tickers:
+                    self.router.mark_host_ok(base_url)
                     ms = (time.perf_counter() - t0) * 1000.0
                     self._record_meta(src_name, ms, "")
                     return {
@@ -482,53 +592,108 @@ class CryptoDataFeed:
                         "error": "",
                         "fetch_ts": self.last_fetch_ts,
                     }
-                err_b = f"{src_name}: empty_response"
+                b_errs.append(f"{src_name}: empty_response")
             except Exception as exc:
-                err_b = f"{src_name}: {type(exc).__name__}: {str(exc)[:100]}"
+                self.router.mark_host_error(base_url, exc)
+                b_errs.append(f"{src_name}: {type(exc).__name__}: {str(exc)[:100]}")
+        err_b = "; ".join(b_errs)
 
         # 2. Gate.io 批量 tickers 兜底
-        try:
-            payload, route = self.router.get_json(
-                f"{self.GATE_BASE}/api/v4/spot/tickers",
-                timeout=(2.5, 6.0),
-            )
-            want_map = {_symbol_to_gate(s): s for s in syms}
-            tickers = {}
-            if isinstance(payload, list):
-                for item in payload:
-                    pair = str(item.get("currency_pair", "")).upper()
-                    sym = want_map.get(pair)
+        err_g = ""
+        if not self.router.is_host_cooled(self.GATE_BASE):
+            try:
+                payload, route = self.router.get_json(
+                    f"{self.GATE_BASE}/api/v4/spot/tickers",
+                    timeout=(2.5, 8.0),
+                )
+                want_map = {_symbol_to_gate(s): s for s in syms}
+                tickers = {}
+                if isinstance(payload, list):
+                    for item in payload:
+                        pair = str(item.get("currency_pair", "")).upper()
+                        sym = want_map.get(pair)
+                        if not sym:
+                            continue
+                        px = float(item.get("last", 0.0) or 0.0)
+                        if px > 0.0 and math.isfinite(px):
+                            tickers[sym] = {
+                                "price": px,
+                                "pct_24h": float(item.get("change_percentage", 0.0) or 0.0),
+                                "high_24h": float(item.get("high_24h", px) or px),
+                                "low_24h": float(item.get("low_24h", px) or px),
+                                "volume_24h": float(item.get("base_volume", 0.0) or 0.0),
+                                "quote_vol_24h": float(item.get("quote_volume", 0.0) or 0.0),
+                            }
+                if tickers:
+                    self.router.mark_host_ok(self.GATE_BASE)
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    self._record_meta("gateio", ms, "")
+                    return {
+                        "tickers": tickers,
+                        "source": "gateio",
+                        "route": route,
+                        "freshness": FRESH_LIVE,
+                        "latency_ms": ms,
+                        "error": "",
+                        "fetch_ts": self.last_fetch_ts,
+                    }
+                err_g = "gateio: empty_response"
+            except Exception as exc:
+                self.router.mark_host_error(self.GATE_BASE, exc)
+                err_g = f"gateio: {type(exc).__name__}: {str(exc)[:100]}"
+        else:
+            err_g = "gateio: cooled"
+
+        # 3. HTX 批量 tickers 兜底
+        err_h = ""
+        if not self.router.is_host_cooled(self.HTX_BASE):
+            try:
+                payload, route = self.router.get_json(
+                    f"{self.HTX_BASE}/market/tickers",
+                    timeout=(2.5, 8.0),
+                )
+                want_htx = {_symbol_to_htx(s): s for s in syms}
+                data_list = payload.get("data", []) if isinstance(payload, dict) else []
+                tickers = {}
+                for item in data_list:
+                    hsym = str(item.get("symbol", "")).lower()
+                    sym = want_htx.get(hsym)
                     if not sym:
                         continue
-                    px = float(item.get("last", 0.0) or 0.0)
+                    px = float(item.get("close", 0.0) or 0.0)
+                    op = float(item.get("open", 0.0) or 0.0)
                     if px > 0.0 and math.isfinite(px):
+                        pct_24h = ((px / op - 1.0) * 100.0) if op > 0.0 else 0.0
                         tickers[sym] = {
                             "price": px,
-                            "pct_24h": float(item.get("change_percentage", 0.0) or 0.0),
-                            "high_24h": float(item.get("high_24h", px) or px),
-                            "low_24h": float(item.get("low_24h", px) or px),
-                            "volume_24h": float(item.get("base_volume", 0.0) or 0.0),
-                            "quote_vol_24h": float(item.get("quote_volume", 0.0) or 0.0),
+                            "pct_24h": pct_24h,
+                            "high_24h": float(item.get("high", px) or px),
+                            "low_24h": float(item.get("low", px) or px),
+                            "volume_24h": float(item.get("amount", 0.0) or 0.0),
+                            "quote_vol_24h": float(item.get("vol", 0.0) or 0.0),
                         }
-            if tickers:
-                ms = (time.perf_counter() - t0) * 1000.0
-                self._record_meta("gateio", ms, "")
-                return {
-                    "tickers": tickers,
-                    "source": "gateio",
-                    "route": route,
-                    "freshness": FRESH_LIVE,
-                    "latency_ms": ms,
-                    "error": "",
-                    "fetch_ts": self.last_fetch_ts,
-                }
-        except Exception as exc:
-            err_g = f"gateio: {type(exc).__name__}: {str(exc)[:100]}"
+                if tickers:
+                    self.router.mark_host_ok(self.HTX_BASE)
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    self._record_meta("htx", ms, "")
+                    return {
+                        "tickers": tickers,
+                        "source": "htx",
+                        "route": route,
+                        "freshness": FRESH_LIVE,
+                        "latency_ms": ms,
+                        "error": "",
+                        "fetch_ts": self.last_fetch_ts,
+                    }
+                err_h = "htx: empty_response"
+            except Exception as exc:
+                self.router.mark_host_error(self.HTX_BASE, exc)
+                err_h = f"htx: {type(exc).__name__}: {str(exc)[:100]}"
         else:
-            err_g = "gateio: empty_response"
+            err_h = "htx: cooled"
 
         ms = (time.perf_counter() - t0) * 1000.0
-        err_all = f"{err_b}; {err_g}"
+        err_all = f"{err_b}; {err_g}; {err_h}"
         self._record_meta("none", ms, err_all)
         return {
             "tickers": {},
@@ -557,17 +722,17 @@ class CryptoDataFeed:
         t0 = time.perf_counter()
         errors: List[str] = []
 
-        # 1. Binance 主源（支持 startTime/endTime 分页）
+        # 1. Binance 官方集群主源（data-api.binance.vision -> api.binance.com -> api3.binance.com）
         try:
-            bars, route = self._fetch_binance_klines(sym, iv, start_sec, end_sec, limit, step_sec)
+            bars, route, b_src = self._fetch_binance_klines(sym, iv, start_sec, end_sec, limit, step_sec)
             if len(bars) > 0:
                 ms = (time.perf_counter() - t0) * 1000.0
-                self._record_meta("binance", ms, "")
+                self._record_meta(b_src, ms, "")
                 return {
                     "symbol": sym,
                     "interval": iv,
                     "bars": bars,
-                    "source": "binance",
+                    "source": b_src,
                     "route": route,
                     "freshness": freshness_tag,
                     "latency_ms": ms,
@@ -581,12 +746,12 @@ class CryptoDataFeed:
                 and (int(end_sec) - int(start_sec)) <= 86400 * 2
             ):
                 ms = (time.perf_counter() - t0) * 1000.0
-                self._record_meta("binance", ms, "")
+                self._record_meta(b_src, ms, "")
                 return {
                     "symbol": sym,
                     "interval": iv,
                     "bars": bars,
-                    "source": "binance",
+                    "source": b_src,
                     "route": route,
                     "freshness": freshness_tag,
                     "latency_ms": ms,
@@ -597,68 +762,77 @@ class CryptoDataFeed:
             errors.append(f"binance:{type(exc).__name__}:{str(exc)[:80]}")
 
         # 2. Gate.io 备源
-        try:
-            bars, route = self._fetch_gate_klines(sym, iv, start_sec, end_sec, limit)
-            if len(bars) > 0:
-                ms = (time.perf_counter() - t0) * 1000.0
-                self._record_meta("gateio", ms, "")
-                return {
-                    "symbol": sym,
-                    "interval": iv,
-                    "bars": bars,
-                    "source": "gateio",
-                    "route": route,
-                    "freshness": freshness_tag,
-                    "latency_ms": ms,
-                    "error": "",
-                    "fetch_ts": self.last_fetch_ts,
-                }
-        except Exception as exc:
-            errors.append(f"gateio:{type(exc).__name__}:{str(exc)[:80]}")
+        if not self.router.is_host_cooled(self.GATE_BASE):
+            try:
+                bars, route = self._fetch_gate_klines(sym, iv, start_sec, end_sec, limit)
+                if len(bars) > 0:
+                    self.router.mark_host_ok(self.GATE_BASE)
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    self._record_meta("gateio", ms, "")
+                    return {
+                        "symbol": sym,
+                        "interval": iv,
+                        "bars": bars,
+                        "source": "gateio",
+                        "route": route,
+                        "freshness": freshness_tag,
+                        "latency_ms": ms,
+                        "error": "",
+                        "fetch_ts": self.last_fetch_ts,
+                    }
+            except Exception as exc:
+                self.router.mark_host_error(self.GATE_BASE, exc)
+                errors.append(f"gateio:{type(exc).__name__}:{str(exc)[:80]}")
 
         # 3. HTX 备源
-        try:
-            bars, route = self._fetch_htx_klines(sym, iv, limit)
-            if start_sec is not None:
-                bars = bars[bars["ts_sec"] >= int(start_sec)]
-            if end_sec is not None:
-                bars = bars[bars["ts_sec"] <= int(end_sec)]
-            if len(bars) > 0:
-                ms = (time.perf_counter() - t0) * 1000.0
-                self._record_meta("htx", ms, "")
-                return {
-                    "symbol": sym,
-                    "interval": iv,
-                    "bars": bars,
-                    "source": "htx",
-                    "route": route,
-                    "freshness": freshness_tag,
-                    "latency_ms": ms,
-                    "error": "",
-                    "fetch_ts": self.last_fetch_ts,
-                }
-        except Exception as exc:
-            errors.append(f"htx:{type(exc).__name__}:{str(exc)[:80]}")
+        if not self.router.is_host_cooled(self.HTX_BASE):
+            try:
+                bars, route = self._fetch_htx_klines(sym, iv, limit)
+                if start_sec is not None:
+                    bars = bars[bars["ts_sec"] >= int(start_sec)]
+                if end_sec is not None:
+                    bars = bars[bars["ts_sec"] <= int(end_sec)]
+                if len(bars) > 0:
+                    self.router.mark_host_ok(self.HTX_BASE)
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    self._record_meta("htx", ms, "")
+                    return {
+                        "symbol": sym,
+                        "interval": iv,
+                        "bars": bars,
+                        "source": "htx",
+                        "route": route,
+                        "freshness": freshness_tag,
+                        "latency_ms": ms,
+                        "error": "",
+                        "fetch_ts": self.last_fetch_ts,
+                    }
+            except Exception as exc:
+                self.router.mark_host_error(self.HTX_BASE, exc)
+                errors.append(f"htx:{type(exc).__name__}:{str(exc)[:80]}")
 
         # 4. Yahoo Finance 备源（与 global_market_data.py 一致）
-        try:
-            bars, route = self._fetch_yahoo_klines(sym, iv, start_sec, end_sec)
-            if len(bars) > 0:
-                ms = (time.perf_counter() - t0) * 1000.0
-                self._record_meta("yahoo", ms, "")
-                return {
-                    "symbol": sym,
-                    "interval": iv,
-                    "bars": bars,
-                    "source": "yahoo",
-                    "route": route,
-                    "freshness": freshness_tag,
-                    "latency_ms": ms,
-                    "error": "",
-                    "fetch_ts": self.last_fetch_ts,
-                }
-        except Exception as exc:
-            errors.append(f"yahoo:{type(exc).__name__}:{str(exc)[:80]}")
+        if not self.router.is_host_cooled(self.YAHOO_BASE):
+            try:
+                bars, route = self._fetch_yahoo_klines(sym, iv, start_sec, end_sec)
+                if len(bars) > 0:
+                    self.router.mark_host_ok(self.YAHOO_BASE)
+                    ms = (time.perf_counter() - t0) * 1000.0
+                    self._record_meta("yahoo", ms, "")
+                    return {
+                        "symbol": sym,
+                        "interval": iv,
+                        "bars": bars,
+                        "source": "yahoo",
+                        "route": route,
+                        "freshness": freshness_tag,
+                        "latency_ms": ms,
+                        "error": "",
+                        "fetch_ts": self.last_fetch_ts,
+                    }
+            except Exception as exc:
+                self.router.mark_host_error(self.YAHOO_BASE, exc)
+                errors.append(f"yahoo:{type(exc).__name__}:{str(exc)[:80]}")
 
         ms = (time.perf_counter() - t0) * 1000.0
         err_txt = "; ".join(errors) if errors else "all_sources_empty"
@@ -683,60 +857,74 @@ class CryptoDataFeed:
         end_sec: Optional[int],
         limit: int,
         step_sec: int,
-    ) -> Tuple[np.ndarray, str]:
-        url = f"{self.BINANCE_BASE}/api/v3/klines"
-        collected: List[Tuple[int, float, float, float, float, float, float]] = []
-        route = self.router.last_route
+    ) -> Tuple[np.ndarray, str, str]:
+        candidates = [(n, u) for n, u in self.BINANCE_ENDPOINTS if not self.router.is_host_cooled(u)]
+        if not candidates:
+            candidates = [self.BINANCE_ENDPOINTS[0]]
+        last_exc: Optional[Exception] = None
 
-        if start_sec is None:
-            params: Dict[str, Any] = {
-                "symbol": symbol,
-                "interval": interval,
-                "limit": max(1, min(1000, int(limit))),
-            }
-            if end_sec is not None:
-                params["endTime"] = int(end_sec) * 1000
-            raw, route = self.router.get_json(url, params=params, timeout=(2.5, 5.0))
-            if isinstance(raw, list):
-                for row in raw:
-                    collected.append((
-                        int(row[0]) // 1000,
-                        float(row[1]), float(row[2]), float(row[3]), float(row[4]),
-                        float(row[5]), float(row[7]),
-                    ))
-        else:
-            cur_ms = int(start_sec) * 1000
-            end_ms = int(end_sec) * 1000 if end_sec is not None else int(time.time() * 1000)
-            pages = 0
-            while cur_ms <= end_ms and pages < 12:
-                pages += 1
-                params = {
-                    "symbol": symbol,
-                    "interval": interval,
-                    "startTime": cur_ms,
-                    "endTime": end_ms,
-                    "limit": 1000,
-                }
-                raw, route = self.router.get_json(url, params=params, timeout=(2.5, 6.0))
-                if not isinstance(raw, list) or not raw:
-                    break
-                last_open_ms = cur_ms
-                for row in raw:
-                    open_ms = int(row[0])
-                    last_open_ms = max(last_open_ms, open_ms)
-                    collected.append((
-                        open_ms // 1000,
-                        float(row[1]), float(row[2]), float(row[3]), float(row[4]),
-                        float(row[5]), float(row[7]),
-                    ))
-                if len(raw) < 1000:
-                    break
-                next_ms = last_open_ms + step_sec * 1000
-                if next_ms <= cur_ms:
-                    break
-                cur_ms = next_ms
+        for src_name, base_url in candidates:
+            url = f"{base_url}/api/v3/klines"
+            collected: List[Tuple[int, float, float, float, float, float, float]] = []
+            route = self.router.last_route
+            try:
+                if start_sec is None:
+                    params: Dict[str, Any] = {
+                        "symbol": symbol,
+                        "interval": interval,
+                        "limit": max(1, min(1000, int(limit))),
+                    }
+                    if end_sec is not None:
+                        params["endTime"] = int(end_sec) * 1000
+                    raw, route = self.router.get_json(url, params=params, timeout=(2.5, 8.0))
+                    if isinstance(raw, list):
+                        for row in raw:
+                            collected.append((
+                                int(row[0]) // 1000,
+                                float(row[1]), float(row[2]), float(row[3]), float(row[4]),
+                                float(row[5]), float(row[7]),
+                            ))
+                else:
+                    cur_ms = int(start_sec) * 1000
+                    end_ms = int(end_sec) * 1000 if end_sec is not None else int(time.time() * 1000)
+                    pages = 0
+                    while cur_ms <= end_ms and pages < 12:
+                        pages += 1
+                        params = {
+                            "symbol": symbol,
+                            "interval": interval,
+                            "startTime": cur_ms,
+                            "endTime": end_ms,
+                            "limit": 1000,
+                        }
+                        raw, route = self.router.get_json(url, params=params, timeout=(2.5, 8.0))
+                        if not isinstance(raw, list) or not raw:
+                            break
+                        last_open_ms = cur_ms
+                        for row in raw:
+                            open_ms = int(row[0])
+                            last_open_ms = max(last_open_ms, open_ms)
+                            collected.append((
+                                open_ms // 1000,
+                                float(row[1]), float(row[2]), float(row[3]), float(row[4]),
+                                float(row[5]), float(row[7]),
+                            ))
+                        if len(raw) < 1000:
+                            break
+                        next_ms = last_open_ms + step_sec * 1000
+                        if next_ms <= cur_ms:
+                            break
+                        cur_ms = next_ms
+                self.router.mark_host_ok(base_url)
+                return normalize_bars(collected), route, src_name
+            except Exception as exc:
+                self.router.mark_host_error(base_url, exc)
+                last_exc = exc
+                continue
 
-        return normalize_bars(collected), route
+        if last_exc is not None:
+            raise last_exc
+        return empty_bars(), self.router.last_route, "binance"
 
     def _fetch_gate_klines(
         self,
@@ -759,7 +947,7 @@ class CryptoDataFeed:
         raw, route = self.router.get_json(
             f"{self.GATE_BASE}/api/v4/spot/candlesticks",
             params=params,
-            timeout=(2.5, 6.0),
+            timeout=(2.5, 8.0),
         )
         # Gate 返回格式: [ts, quote_vol, close, high, low, open, base_vol, is_closed]
         rows: List[Tuple[int, float, float, float, float, float, float]] = []
@@ -787,7 +975,7 @@ class CryptoDataFeed:
         raw, route = self.router.get_json(
             f"{self.HTX_BASE}/market/history/kline",
             params=params,
-            timeout=(2.5, 6.0),
+            timeout=(2.5, 8.0),
         )
         rows: List[Tuple[int, float, float, float, float, float, float]] = []
         data = raw.get("data", []) if isinstance(raw, dict) else []
@@ -821,7 +1009,7 @@ class CryptoDataFeed:
         raw, route = self.router.get_json(
             f"{self.YAHOO_BASE}/v8/finance/chart/{yahoo_sym}",
             params=params,
-            timeout=(2.5, 6.0),
+            timeout=(2.5, 8.0),
         )
         rows: List[Tuple[int, float, float, float, float, float, float]] = []
         res_list = ((raw or {}).get("chart") or {}).get("result") or []

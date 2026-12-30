@@ -1029,3 +1029,96 @@ def test_audit_evolution_features_mfe_mae_and_near_miss():
     assert evo["near_miss_count"] == 1
     assert evo["top_near_miss_gates"][0]["gate"] == "OBV 站上 MAOBV(30)"
     assert len(evo["suggestions"]) >= 1
+
+
+def test_single_read_timeout_does_not_trip_proxy_breaker_until_streak():
+    """单次 ReadTimeout 仅临时降级直连不熔断全局代理，连续第 2 次才触发 120s 熔断。"""
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"ok": True}
+
+    class _FakeSession:
+        trust_env = False
+
+        def get(self, url, params=None, headers=None, proxies=None, timeout=None):
+            if proxies is not None:
+                raise requests.exceptions.ReadTimeout("slow upstream")
+            return _FakeResp()
+
+    router = AdaptiveRouteSession(
+        network_mode="auto",
+        proxy_provider=lambda: {"enabled": True, "proxy_url": "http://127.0.0.1:7890"},
+        session=_FakeSession(),  # type: ignore[arg-type]
+    )
+    _, r1 = router.get_json("https://example.com/1")
+    assert r1 == "direct"
+    assert router.get_route_status()["proxy_breaker_remaining_sec"] == 0.0
+
+    _, r2 = router.get_json("https://example.com/2")
+    assert r2 == "direct"
+    assert router.get_route_status()["proxy_breaker_remaining_sec"] > 0.0
+
+
+def test_binance_451_auto_skips_to_vision_and_htx_ticker_fallback():
+    """api.binance.com 451 自动冷却并切 data-api.binance.vision；Binance+Gate 失败时回退 HTX tickers。"""
+    now_ms = int((time.time() - 60) * 1000)
+
+    class _Resp:
+        def __init__(self, code: int, payload: Any):
+            self.status_code = code
+            self._payload = payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                err = requests.exceptions.HTTPError(f"HTTP {self.status_code}")
+                err.response = self
+                raise err
+
+        def json(self):
+            return self._payload
+
+    class _ClusterSess:
+        trust_env = False
+
+        def get(self, url, params=None, headers=None, proxies=None, timeout=None):
+            if "api.binance.com" in url:
+                return _Resp(451, {})
+            if "data-api.binance.vision" in url and "klines" in url:
+                return _Resp(200, [[now_ms, "50000", "50100", "49900", "50050", "10", now_ms + 59999, "500500"]])
+            raise requests.exceptions.ConnectionError("unreachable")
+
+    feed_a = CryptoDataFeed(
+        network_mode="direct",
+        proxy_provider=lambda: {"enabled": False, "proxy_url": ""},
+        session=_ClusterSess(),  # type: ignore[arg-type]
+    )
+    # 主动标记 api.binance.com 451，验证进入 cooled_hosts
+    err451 = requests.exceptions.HTTPError("451")
+    err451.response = _Resp(451, {})
+    feed_a.router.mark_host_error("https://api.binance.com", err451)
+    assert "api.binance.com" in feed_a.router.get_route_status()["cooled_hosts"]
+
+    k_res = feed_a.fetch_klines("BTCUSDT", "1m", limit=1)
+    assert k_res["source"] == "binance_data"
+    assert len(k_res["bars"]) == 1
+
+    class _HtxFallbackSess:
+        trust_env = False
+
+        def get(self, url, params=None, headers=None, proxies=None, timeout=None):
+            if "huobi.pro/market/tickers" in url:
+                return _Resp(200, {"data": [{"symbol": "btcusdt", "open": 49000.0, "close": 50000.0, "high": 50500.0, "low": 48800.0, "amount": 100.0, "vol": 5000000.0}]})
+            raise requests.exceptions.ConnectionError("down")
+
+    feed_b = CryptoDataFeed(
+        network_mode="direct",
+        proxy_provider=lambda: {"enabled": False, "proxy_url": ""},
+        session=_HtxFallbackSess(),  # type: ignore[arg-type]
+    )
+    t_res = feed_b.fetch_tickers_24h(["BTCUSDT"])
+    assert t_res["source"] == "htx"
+    assert t_res["tickers"]["BTCUSDT"]["price"] == pytest.approx(50000.0)
+    assert t_res["tickers"]["BTCUSDT"]["pct_24h"] == pytest.approx((50000.0 / 49000.0 - 1.0) * 100.0, rel=1e-4)
