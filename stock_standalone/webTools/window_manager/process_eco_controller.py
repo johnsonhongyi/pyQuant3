@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 # Win32 常量与结构体
 # ==============================================================================
 PROCESS_SET_INFORMATION = 0x0200
+PROCESS_SUSPEND_RESUME = 0x0800
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 IDLE_PRIORITY_CLASS = 0x00000040
@@ -93,6 +94,29 @@ BUILD_GUARD_EXE_NAMES: frozenset[str] = frozenset({
     "lld-link.exe",
     "pyinstaller.exe",
     "upx.exe",
+})
+
+# 可选低功耗挂起默认白名单（仅闭源外部行情软件，用户可在 UI 自由增删；默认开关关闭）
+DEFAULT_SUSPEND_WHITELIST: str = (
+    "mainfree.exe, TdxW.exe, hexin.exe, hxperformance.exe, HxExternal.exe"
+)
+
+# 绝对禁挂起黑名单：即使误写入白名单也绝不挂起（系统、远程、编译器、交易下单与本地量化端）
+SUSPEND_NEVER_NAMES: frozenset[str] = PROTECTED_PROCESS_NAMES | frozenset({
+    "xiadan.exe",
+    "instock_monitortk_nuita.exe",
+    "ats_terminal_nuitka.exe",
+    "人气共振2.22.exe",
+    "异动联动.exe",
+    "python.exe",
+    "pythonw.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "windowsterminal.exe",
+    "antigravity.exe",
+    "weixin.exe",
+    "wechatappex.exe",
 })
 
 
@@ -565,3 +589,308 @@ class ProcessEcoController:
         if stats["restored"] > 0:
             self._log(f"♻️ [进程Eco] 启动自愈：已恢复上次残留的 {stats['restored']} 个进程默认性能")
         return stats["restored"]
+
+
+# ==============================================================================
+# 可选低功耗进程挂起 / 唤醒毫秒级恢复（Win32 NtSuspendProcess / NtResumeProcess）
+# ==============================================================================
+_NTDLL_CACHE: Any = None
+
+
+def _get_ntdll() -> Any:
+    global _NTDLL_CACHE
+    if _NTDLL_CACHE is None:
+        nt = ctypes.WinDLL("ntdll", use_last_error=True)
+        nt.NtSuspendProcess.argtypes = [wintypes.HANDLE]
+        nt.NtSuspendProcess.restype = ctypes.c_long
+        nt.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        nt.NtResumeProcess.restype = ctypes.c_long
+        _NTDLL_CACHE = nt
+    return _NTDLL_CACHE
+
+
+def _default_suspend_process(pid: int) -> bool:
+    if os.name != "nt":
+        return False
+    h = None
+    try:
+        k32 = _get_kernel32()
+        h = k32.OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        return int(_get_ntdll().NtSuspendProcess(h)) == 0
+    except Exception:
+        return False
+    finally:
+        if h:
+            try:
+                _get_kernel32().CloseHandle(h)
+            except Exception:
+                pass
+
+
+def _default_resume_process(pid: int) -> bool:
+    if os.name != "nt":
+        return False
+    h = None
+    try:
+        k32 = _get_kernel32()
+        h = k32.OpenProcess(PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        return int(_get_ntdll().NtResumeProcess(h)) == 0
+    except Exception:
+        return False
+    finally:
+        if h:
+            try:
+                _get_kernel32().CloseHandle(h)
+            except Exception:
+                pass
+
+
+class ProcessSuspendStateStore:
+    """持久化被挂起的进程快照（PID + create_time + name），确保崩溃重启后可安全自愈解冻。"""
+
+    @classmethod
+    def state_path(cls) -> Path:
+        root = _resolve_app_root()
+        d = Path(root) / "data"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            d = Path.home() / ".power_plan_manager"
+            d.mkdir(parents=True, exist_ok=True)
+        return d / "process_suspend_state.json"
+
+    @classmethod
+    def load(cls, path: Optional[Path] = None, host: Optional[str] = None) -> Dict[str, Any]:
+        p = Path(path) if path is not None else cls.state_path()
+        h = host or socket.gethostname()
+        try:
+            if not p.exists():
+                return {}
+            with open(p, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return {}
+            machines = raw.get("machines")
+            if isinstance(machines, dict):
+                node = machines.get(h)
+                return dict(node) if isinstance(node, dict) else {}
+            return {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def save(cls, data: Dict[str, Any], path: Optional[Path] = None, host: Optional[str] = None) -> bool:
+        p = Path(path) if path is not None else cls.state_path()
+        h = host or socket.gethostname()
+        try:
+            raw: Dict[str, Any] = {"machines": {}}
+            if p.exists():
+                try:
+                    with open(p, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict) and isinstance(loaded.get("machines"), dict):
+                        raw = loaded
+                except Exception:
+                    raw = {"machines": {}}
+            raw.setdefault("machines", {})[h] = dict(data)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(raw, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, p)
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def clear(cls, path: Optional[Path] = None, host: Optional[str] = None) -> None:
+        cls.save({"active": False, "updated_at": time.time(), "tracked": []}, path=path, host=host)
+
+
+class ProcessSuspendController:
+    """低功耗白名单闭源行情软件挂起/唤醒毫秒级恢复控制器（严禁挂起下单及系统关键进程）。"""
+
+    def __init__(
+        self,
+        *,
+        state_path: Optional[Path] = None,
+        iter_procs_fn: Optional[Callable[[], Iterable[Dict[str, Any]]]] = None,
+        suspend_fn: Optional[Callable[[int], bool]] = None,
+        resume_fn: Optional[Callable[[int], bool]] = None,
+        get_proc_create_time_fn: Optional[Callable[[int], Optional[float]]] = None,
+        self_pids: Optional[Set[int]] = None,
+        on_log: Optional[Callable[[str], None]] = None,
+    ):
+        self._state_path = state_path
+        self._iter_procs = iter_procs_fn or _default_iter_procs
+        self._suspend = suspend_fn or _default_suspend_process
+        self._resume = resume_fn or _default_resume_process
+        self._get_create_time = get_proc_create_time_fn or _default_get_proc_create_time
+        self._self_pids = {int(p) for p in self_pids} if self_pids is not None else {os.getpid(), os.getppid()}
+        self._on_log = on_log
+        self._lock = threading.Lock()
+        self._active = False
+        self._tracked: Dict[int, Dict[str, Any]] = {}
+
+    def _log(self, msg: str) -> None:
+        logger.info(msg)
+        if self._on_log is not None:
+            try:
+                self._on_log(msg)
+            except Exception:
+                pass
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return bool(self._active)
+
+    def tracked_count(self) -> int:
+        with self._lock:
+            return len(self._tracked)
+
+    def _is_eligible(self, info: Dict[str, Any], whitelist: Set[str]) -> bool:
+        if not whitelist:
+            return False
+        pid = int(info.get("pid") or 0)
+        if pid <= 4 or pid in self._self_pids:
+            return False
+        name = str(info.get("name") or "").strip().lower()
+        if not name or name not in whitelist or name in SUSPEND_NEVER_NAMES:
+            return False
+        exe = str(info.get("exe") or "").strip().lower().replace("/", "\\")
+        if exe.startswith("c:\\windows\\"):
+            return False
+        return True
+
+    def _persist_locked(self) -> None:
+        ProcessSuspendStateStore.save(
+            {
+                "active": self._active,
+                "updated_at": time.time(),
+                "tracked": list(self._tracked.values()),
+            },
+            path=self._state_path,
+        )
+
+    def _format_names(self, entries: List[Dict[str, Any]]) -> str:
+        names = sorted({str(e.get("name") or "").strip() for e in entries if e.get("name")})
+        if not names:
+            return ""
+        shown = ", ".join(names[:6])
+        if len(names) > 6:
+            shown += " 等"
+        return f"（{shown}）"
+
+    def _suspend_untracked(self, whitelist: Set[str]) -> List[Dict[str, Any]]:
+        added: List[Dict[str, Any]] = []
+        for info in self._iter_procs():
+            try:
+                pid = int(info.get("pid") or 0)
+                if pid in self._tracked:
+                    continue
+                if not self._is_eligible(info, whitelist):
+                    continue
+                if not self._suspend(pid):
+                    continue
+                entry = {
+                    "pid": pid,
+                    "create_time": float(info.get("create_time") or 0.0),
+                    "name": str(info.get("name") or ""),
+                }
+                self._tracked[pid] = entry
+                added.append(entry)
+            except Exception:
+                continue
+        return added
+
+    def _resume_entries(self, entries: List[Dict[str, Any]]) -> Dict[str, int]:
+        resumed = 0
+        skipped_recycled = 0
+        gone = 0
+        for entry in entries:
+            try:
+                pid = int(entry.get("pid") or 0)
+                if pid <= 4:
+                    continue
+                saved_ct = float(entry.get("create_time") or 0.0)
+                cur_ct = self._get_create_time(pid)
+                if cur_ct is None:
+                    gone += 1
+                    continue
+                if saved_ct > 0.0 and abs(float(cur_ct) - saved_ct) >= 2.0:
+                    skipped_recycled += 1
+                    continue
+                if self._resume(pid):
+                    resumed += 1
+            except Exception:
+                continue
+        return {"resumed": resumed, "skipped_recycled": skipped_recycled, "gone": gone}
+
+    def enter_suspend_mode(self, whitelist_names: Any) -> Dict[str, Any]:
+        whitelist = parse_exclude_names(whitelist_names)
+        with self._lock:
+            added = self._suspend_untracked(whitelist)
+            self._active = True
+            self._persist_locked()
+            total = len(self._tracked)
+            sample = self._format_names(list(self._tracked.values()))
+        if added:
+            self._log(f"⏸️ [进程挂起] 已挂起 {total} 个白名单闭源行情进程{sample}，唤醒/退出将毫秒级恢复")
+        return {"active": True, "added": len(added), "total": total}
+
+    def sweep_and_sync(self, whitelist_names: Any) -> Dict[str, Any]:
+        whitelist = parse_exclude_names(whitelist_names)
+        removed_entries: List[Dict[str, Any]] = []
+        with self._lock:
+            if not self._active:
+                return {"active": False, "added": 0, "removed": 0, "total": len(self._tracked)}
+            # 1. 若用户从白名单移除了某个仍在挂起的进程，立即解冻
+            for pid in list(self._tracked.keys()):
+                nm = str(self._tracked[pid].get("name") or "").strip().lower()
+                if nm not in whitelist or nm in SUSPEND_NEVER_NAMES:
+                    removed_entries.append(self._tracked.pop(pid))
+            # 2. 增量挂起新启动的白名单进程
+            added = self._suspend_untracked(whitelist)
+            if added or removed_entries:
+                self._persist_locked()
+            total = len(self._tracked)
+            sample_added = self._format_names(added)
+            sample_removed = self._format_names(removed_entries)
+        if removed_entries:
+            self._resume_entries(removed_entries)
+            self._log(f"▶️ [进程挂起] 白名单已移除，已恢复 {len(removed_entries)} 个进程{sample_removed}")
+        if added:
+            self._log(f"⏸️ [进程挂起] 已增量挂起 {len(added)} 个新启动白名单进程{sample_added}")
+        return {"active": True, "added": len(added), "removed": len(removed_entries), "total": total}
+
+    def resume_all(self, *, reason: str = "wake") -> Dict[str, Any]:
+        with self._lock:
+            entries = list(self._tracked.values())
+            was_active = self._active or bool(entries)
+            self._active = False
+            self._tracked.clear()
+            ProcessSuspendStateStore.clear(path=self._state_path)
+        stats = self._resume_entries(entries)
+        if was_active and entries:
+            self._log(
+                f"▶️ [进程挂起] 已毫秒级恢复 {stats['resumed']} 个挂起进程"
+                + (f"（跳过已退出 {stats['gone']} 个）" if stats["gone"] else "")
+            )
+        return stats
+
+    def recover_stale_suspended(self) -> int:
+        saved = ProcessSuspendStateStore.load(path=self._state_path)
+        entries = saved.get("tracked") or []
+        if not entries:
+            return 0
+        stats = self._resume_entries(entries)
+        ProcessSuspendStateStore.clear(path=self._state_path)
+        if stats["resumed"] > 0:
+            self._log(f"♻️ [进程挂起] 启动自愈：已恢复上次残留挂起的 {stats['resumed']} 个进程")
+        return stats["resumed"]

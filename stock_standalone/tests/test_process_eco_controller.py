@@ -293,3 +293,146 @@ def test_detect_active_build_process_and_power_worker_guard():
     assert w.tick(now=_dt(2026, 12, 29, 22, 1)) == "low"
     assert active[0] == "low-guid"
     assert eco_events == ["enter"]
+
+
+def test_suspend_controller_whitelist_hardblock_and_sync():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "suspend_state.json"
+        suspended = []
+        resumed = []
+        procs = [
+            {"pid": 100, "name": "TdxW.exe", "exe": r"D:\TDX\TdxW.exe", "create_time": 10.0},
+            {"pid": 101, "name": "mainfree.exe", "exe": r"D:\DFCF\mainfree.exe", "create_time": 20.0},
+            {"pid": 102, "name": "xiadan.exe", "exe": r"D:\THS\xiadan.exe", "create_time": 30.0},
+            {"pid": 103, "name": "explorer.exe", "exe": r"C:\Windows\explorer.exe", "create_time": 40.0},
+            {"pid": 104, "name": "instock_MonitorTK_Nuita.exe", "exe": r"D:\ATS\instock_MonitorTK_Nuita.exe", "create_time": 50.0},
+            {"pid": 105, "name": "Weixin.exe", "exe": r"D:\Weixin\Weixin.exe", "create_time": 60.0},
+            {"pid": 106, "name": "unlisted.exe", "exe": r"D:\Other\unlisted.exe", "create_time": 70.0},
+        ]
+        ct_map = {p["pid"]: p["create_time"] for p in procs}
+        logs = []
+        ctrl = pec.ProcessSuspendController(
+            state_path=sp,
+            iter_procs_fn=lambda: list(procs),
+            suspend_fn=lambda pid: suspended.append(pid) or True,
+            resume_fn=lambda pid: resumed.append(pid) or True,
+            get_proc_create_time_fn=lambda pid: ct_map.get(pid),
+            self_pids={9999},
+            on_log=logs.append,
+        )
+        # 即便用户误把 xiadan / explorer / TK / Weixin 填入白名单也绝不挂起
+        wl = "TdxW.exe, mainfree.exe, xiadan.exe, explorer.exe, instock_MonitorTK_Nuita.exe, Weixin.exe"
+        res = ctrl.enter_suspend_mode(wl)
+        assert res["total"] == 2
+        assert suspended == [100, 101]
+        assert ctrl.is_active() is True
+
+        # 白名单移除 mainfree.exe，并新增启动 hexin.exe -> 立即恢复 101 并挂起 107
+        procs.append({"pid": 107, "name": "hexin.exe", "exe": r"D:\THS\hexin.exe", "create_time": 80.0})
+        ct_map[107] = 80.0
+        sync = ctrl.sweep_and_sync("TdxW.exe, hexin.exe")
+        assert sync["removed"] == 1
+        assert sync["added"] == 1
+        assert resumed == [101]
+        assert suspended == [100, 101, 107]
+
+        # PID 复用保护：100 create_time 变化跳过，107 正常恢复
+        ct_map[100] = 9999.0
+        fin = ctrl.resume_all(reason="wake")
+        assert fin["resumed"] == 1
+        assert fin["skipped_recycled"] == 1
+        assert resumed == [101, 107]
+        assert ctrl.is_active() is False
+
+
+def test_suspend_controller_recover_stale_after_crash():
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "suspend_state.json"
+        pec.ProcessSuspendStateStore.save(
+            {
+                "active": True,
+                "tracked": [
+                    {"pid": 200, "create_time": 55.0, "name": "TdxW.exe"},
+                    {"pid": 201, "create_time": 66.0, "name": "gone.exe"},
+                ],
+            },
+            path=sp,
+        )
+        resumed = []
+        ctrl = pec.ProcessSuspendController(
+            state_path=sp,
+            resume_fn=lambda pid: resumed.append(pid) or True,
+            get_proc_create_time_fn=lambda pid: 55.0 if pid == 200 else None,
+        )
+        assert ctrl.recover_stale_suspended() == 1
+        assert resumed == [200]
+        assert pec.ProcessSuspendStateStore.load(path=sp)["tracked"] == []
+
+
+def test_power_plan_worker_suspend_delay_and_instant_resume():
+    from unittest import mock
+
+    now = {"t": 100.0}
+    idle = {"v": 300.0}
+    active = ["low-guid"]
+    events = []
+
+    class _FakeSuspend:
+        def __init__(self): self.active = False
+        def is_active(self): return self.active
+        def tracked_count(self): return 2 if self.active else 0
+        def enter_suspend_mode(self, wl):
+            self.active = True
+            events.append(("enter", wl))
+        def sweep_and_sync(self, wl):
+            events.append(("sweep", wl))
+        def resume_all(self, reason="wake"):
+            self.active = False
+            events.append(("resume", reason))
+
+    class _NoopEco:
+        def is_in_switch_grace(self, _m=None): return False
+        def is_in_remote_session(self): return False
+        def is_local_active_session(self): return True
+        def is_auto_switched_to_internal(self): return False
+        def can_auto_switch(self, _m=None): return False
+
+    w = ppm.PowerPlanWorker(
+        get_idle=lambda: idle["v"],
+        get_active=lambda: active[0],
+        set_active=lambda g: active.__setitem__(0, g) or True,
+        write_state=lambda **kw: True,
+        display_eco=_NoopEco(),
+        process_suspend=_FakeSuspend(),
+    )
+    w.cfg = dict(
+        ppm.PowerPlanStore.DEFAULT_MACHINE_CONFIG,
+        enabled=True,
+        normal_guid="normal-guid",
+        low_guid="low-guid",
+        idle_minutes=1,
+        display_eco_enabled=False,
+        process_suspend_enabled=True,
+        process_suspend_names="mainfree.exe, TdxW.exe",
+        process_suspend_delay_sec=60,
+        high_perf_start="08:00",
+        high_perf_end="15:30",
+        high_perf_days=[0, 1, 2, 3, 4],
+        use_trade_calendar=False,
+        schedules=None,
+    )
+    night = _dt(2026, 12, 30, 22, 0)
+    with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now["t"]):
+        w.tick(night)
+        assert events == []  # 刚进低功耗，未满 60s 不挂起
+        now["t"] = 130.0
+        w.tick(night)
+        assert events == []
+        now["t"] = 165.0
+        w.tick(night)
+        assert events == [("enter", "mainfree.exe, TdxW.exe")]
+        # 唤醒立即恢复
+        idle["v"] = 0.0
+        now["t"] = 180.0
+        w.tick(night)
+        assert events == [("enter", "mainfree.exe, TdxW.exe"), ("resume", "wake")]

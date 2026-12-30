@@ -364,6 +364,9 @@ class PowerPlanStore:
         "display_eco_turn_off_screen": True,
         "process_eco_enabled": True,
         "process_eco_exclude_names": "",
+        "process_suspend_enabled": False,
+        "process_suspend_names": "mainfree.exe, TdxW.exe, hexin.exe, hxperformance.exe, HxExternal.exe",
+        "process_suspend_delay_sec": 60,
         "legion_fnq_enabled": False,
         "interrupt_alert_enabled": True,
         "interrupt_alert_threshold": 5000,
@@ -1413,6 +1416,7 @@ class PowerPlanWorker(QThread):
                  write_state: Optional[Callable[..., bool]] = None,
                  display_eco: Optional[Any] = None,
                  process_eco: Optional[Any] = None,
+                 process_suspend: Optional[Any] = None,
                  detect_build_proc: Optional[Callable[[], Optional[str]]] = None,
                  get_active_layout_name: Optional[Callable[[], str]] = None,
                  interrupt_reader: Optional[Callable[[], Optional[float]]] = None,
@@ -1433,6 +1437,7 @@ class PowerPlanWorker(QThread):
         self._eco_attempted_in_low: bool = False
         self._build_guard_active: bool = False
         self._last_proc_eco_sweep_mono: float = 0.0
+        self._last_proc_suspend_sweep_mono: float = 0.0
         self._intr_monitor: Optional[_InterruptRateMonitor] = None
         self._proc_cpu_monitor: Optional[_ProcessCpuSnapshotMonitor] = None
         if interrupt_reader is not None:
@@ -1507,6 +1512,17 @@ class PowerPlanWorker(QThread):
                 self._process_eco = None
         else:
             self._process_eco = None
+        if process_suspend is not None:
+            self._process_suspend = process_suspend
+        elif "PYTEST_CURRENT_TEST" not in os.environ:
+            try:
+                from .process_eco_controller import ProcessSuspendController
+                self._process_suspend = ProcessSuspendController(on_log=self._emit_status_safe)
+                self._process_suspend.recover_stale_suspended()
+            except Exception:
+                self._process_suspend = None
+        else:
+            self._process_suspend = None
         if legion_thermal is not None:
             self._legion_thermal = legion_thermal
         elif "PYTEST_CURRENT_TEST" not in os.environ:
@@ -1891,6 +1907,11 @@ class PowerPlanWorker(QThread):
                 self._process_eco.restore_all(reason="exit")
             except Exception:
                 pass
+        if self._process_suspend is not None and self._process_suspend.is_active():
+            try:
+                self._process_suspend.resume_all(reason="exit")
+            except Exception:
+                pass
         if (self._legion_thermal is not None
                 and self.cfg.get("legion_fnq_enabled", False)
                 and self.cfg.get("restore_normal_on_exit", True)
@@ -2036,6 +2057,26 @@ class PowerPlanWorker(QThread):
                     self._last_proc_eco_sweep_mono = now_mono
             elif self._process_eco.is_active():
                 self._process_eco.restore_all(reason="wake")
+
+        # 可选闭源行情软件低功耗挂起 / 唤醒毫秒级恢复（严格白名单，默认关闭，严禁挂起下单进程）
+        if self._process_suspend is not None:
+            susp_on = bool(cfg.get("process_suspend_enabled", False))
+            susp_names = cfg.get("process_suspend_names", "")
+            susp_delay = max(15.0, float(cfg.get("process_suspend_delay_sec", 60.0)))
+            if (
+                target == "low"
+                and susp_on
+                and self._low_since_mono is not None
+                and (now_mono - self._low_since_mono) >= susp_delay
+            ):
+                if not self._process_suspend.is_active():
+                    self._process_suspend.enter_suspend_mode(susp_names)
+                    self._last_proc_suspend_sweep_mono = now_mono
+                elif (now_mono - self._last_proc_suspend_sweep_mono) >= 60.0:
+                    self._process_suspend.sweep_and_sync(susp_names)
+                    self._last_proc_suspend_sweep_mono = now_mono
+            elif self._process_suspend.is_active():
+                self._process_suspend.resume_all(reason="wake")
 
         # 拯救者 Fn+Q 硬件热模式联动（低功耗->安静蓝灯1，常规->均衡白灯2，单飞异步绝不阻塞 tick）
         if self._legion_thermal is not None and bool(cfg.get("legion_fnq_enabled", False)):
@@ -2685,6 +2726,30 @@ if _HAS_QT:
             hd_dwm.addWidget(self.lbl_dwm_task_status)
             v4.addLayout(hd_dwm)
 
+            hd_susp = QHBoxLayout()
+            hd_susp.setSpacing(6)
+            self.chk_process_suspend = QCheckBox("低功耗挂起白名单闭源行情软件（唤醒秒恢复）")
+            self.chk_process_suspend.setToolTip(
+                "进入低功耗持续 60s 后，对白名单内的闭源外部行情进程执行 NtSuspendProcess 挂起（CPU 与中断归 0）；\n"
+                "动键鼠唤醒、到点开盘、取消勾选或退出管理器时立即 NtResumeProcess 毫秒级恢复。\n"
+                "安全硬拦截：xiadan.exe、TK、ATS、人气共振、异动联动、系统/远程/终端进程即使填入白名单也绝不挂起。"
+            )
+            hd_susp.addWidget(self.chk_process_suspend)
+            self.edt_process_suspend_names = QLineEdit()
+            self.edt_process_suspend_names.setPlaceholderText("逗号分隔，如: mainfree.exe, TdxW.exe, hexin.exe")
+            self.edt_process_suspend_names.setToolTip("允许挂起的进程名白名单（逗号/分号分隔，不区分大小写）")
+            hd_susp.addWidget(self.edt_process_suspend_names, 1)
+            self.btn_reset_suspend_names = QPushButton("↺ 默认")
+            self.btn_reset_suspend_names.setFixedWidth(64)
+            self.btn_reset_suspend_names.setToolTip("恢复默认闭源行情软件白名单")
+            self.btn_reset_suspend_names.clicked.connect(
+                lambda: self.edt_process_suspend_names.setText(
+                    "mainfree.exe, TdxW.exe, hexin.exe, hxperformance.exe, HxExternal.exe"
+                )
+            )
+            hd_susp.addWidget(self.btn_reset_suspend_names)
+            v4.addLayout(hd_susp)
+
             hd4 = QHBoxLayout()
             hd4.setSpacing(6)
             self.btn_pin_igpu = QPushButton("📌 一键锁核显")
@@ -2848,6 +2913,10 @@ if _HAS_QT:
             self.chk_return_console.setChecked(bool(self.cfg.get("display_eco_return_console", False)))
             self.chk_dwm_auto_restart.setChecked(bool(self.cfg.get("dwm_auto_restart_enabled", True)))
             self.chk_process_eco.setChecked(bool(self.cfg.get("process_eco_enabled", True)))
+            self.chk_process_suspend.setChecked(bool(self.cfg.get("process_suspend_enabled", False)))
+            self.edt_process_suspend_names.setText(
+                str(self.cfg.get("process_suspend_names", "mainfree.exe, TdxW.exe, hexin.exe, hxperformance.exe, HxExternal.exe"))
+            )
             self.chk_legion_fnq.setChecked(bool(self.cfg.get("legion_fnq_enabled", False)))
             self._refresh_reset_task_ui()
             self._refresh_return_console_ui()
@@ -3111,8 +3180,10 @@ if _HAS_QT:
                 peco = getattr(self.worker, "_process_eco", None) if self.worker is not None else None
                 if peco is not None and peco.is_active():
                     peco_txt = f"节能中({peco.tracked_count()}个)"
+                psusp = getattr(self.worker, "_process_suspend", None) if self.worker is not None else None
+                susp_txt = f"  |  挂起: {psusp.tracked_count()}个" if (psusp is not None and psusp.is_active() and psusp.tracked_count() > 0) else ""
                 self.lbl_eco_status.setText(
-                    f"当前显示: {disp_txt}  |  独显状态: {gpu_txt}  |  上次动作: {act_cn}  |  进程Eco: {peco_txt}"
+                    f"当前显示: {disp_txt}  |  独显状态: {gpu_txt}  |  上次动作: {act_cn}  |  进程Eco: {peco_txt}{susp_txt}"
                 )
                 if gpu_txt == "D3":
                     self.lbl_eco_status.setStyleSheet("color:#4ade80;padding-top:2px;")
@@ -3361,6 +3432,8 @@ if _HAS_QT:
                 "display_eco_return_console": self.chk_return_console.isChecked(),
                 "dwm_auto_restart_enabled": self.chk_dwm_auto_restart.isChecked(),
                 "process_eco_enabled": self.chk_process_eco.isChecked(),
+                "process_suspend_enabled": self.chk_process_suspend.isChecked(),
+                "process_suspend_names": self.edt_process_suspend_names.text().strip(),
                 "legion_fnq_enabled": self.chk_legion_fnq.isChecked(),
                 "schedules": [_pmb.normalize_rule(r, idx=i) for i, r in enumerate(self._schedules)],
             })
@@ -3385,6 +3458,12 @@ if _HAS_QT:
                         peco = getattr(self.worker, "_process_eco", None)
                         if peco is not None and peco.is_active():
                             peco.restore_all(reason="disabled")
+                    psusp = getattr(self.worker, "_process_suspend", None)
+                    if psusp is not None and psusp.is_active():
+                        if not self.cfg.get("process_suspend_enabled", False):
+                            psusp.resume_all(reason="disabled")
+                        else:
+                            psusp.sweep_and_sync(self.cfg.get("process_suspend_names", ""))
                 self._refresh_eco_status_ui()
                 self._update_schedule_preview()
                 self._log("✅ 已保存并应用（TK / ATS 将自动同步最新策略）")
