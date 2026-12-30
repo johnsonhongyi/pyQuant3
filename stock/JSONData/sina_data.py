@@ -307,6 +307,7 @@ class Sina:
             [cct.code_to_symbol(stock_code) for stock_code in self.stock_codes])
         self.stock_list = []
         self.request_num = len(self.stock_with_exchange_list) // self.max_num
+        num_end = 0
         for range_start in range(self.request_num):
             num_start = self.max_num * range_start
             num_end = self.max_num * (range_start + 1)
@@ -428,6 +429,7 @@ class Sina:
 
             self.stock_list = []
             self.request_num = len(self.stock_with_exchange_list) // self.max_num
+            num_end = 0
             for range_start in range(self.request_num):
                 num_start = self.max_num * range_start
                 num_end = self.max_num * (range_start + 1)
@@ -442,10 +444,11 @@ class Sina:
                     self.stock_with_exchange_list[num_end:])
                 self.stock_list.append(request_list)
                 self.request_num += 1
-            else:
+            elif self.request_num == 0 and len(self.stock_with_exchange_list) > 0:
                 request_list = ','.join(
                     self.stock_with_exchange_list)
                 self.stock_list.append(request_list)
+                self.request_num += 1
             # a = 0
             # for x in range(self.request_num):
             #     print x
@@ -535,6 +538,8 @@ class Sina:
         # Return(self.stock_data.append(response.text))
 
     def get_stock_data(self, retry_count=3, pause=0.01):
+        if not self.stock_list:
+            return pd.DataFrame()
         threads = []
         for index in range(self.request_num):
             threads.append(self.get_stocks_by_range(index))
@@ -776,6 +781,7 @@ class Sina:
                 [ cct.code_to_symbol(stock_code)  for stock_code in ulist])
             self.request_num = len(
                 self.stock_with_exchange_list) // self.max_num
+            num_end = 0
             for range_start in range(self.request_num):
                 num_start = self.max_num * range_start
                 num_end = self.max_num * (range_start + 1)

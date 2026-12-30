@@ -1,5 +1,8 @@
 # -*- coding:utf-8 -*-
 # 缠论K线图展示完整版
+import os
+for _env_k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_env_k, "1")
 import logging
 import sys
 stdout = sys.stdout
@@ -295,7 +298,7 @@ def show_chan_mpl_tdx(code, start_date=None, end_date=None, stock_days=60, resam
                 h5_fname = 'sina_MultiIndex_data'
                 h5_table = 'all_10'
                 time_s = time.time()
-                h5 = h5a.load_hdf_db(h5_fname, table=h5_table, code_l=None, timelimit=False, dratio_limit=0.12)
+                h5 = h5a.load_hdf_db(h5_fname, table=h5_table, code_l=[code] if code else None, timelimit=False, dratio_limit=0.12)
                 quotes = cct.get_limit_multiIndex_freq(h5, freq=resample.upper(), col='all', start=start, end=end, code=code)
                 quotes = quotes.reset_index().set_index('ticktime')
                 # period_stock_data['close'] = stock_data['close'].resample(period_type, how='last')
@@ -617,7 +620,7 @@ def show_chan_mpl_tdx(code, start_date=None, end_date=None, stock_days=60, resam
     # print ("kdh:%s"%(kdh.values))
     # log.debug("kdl_mode:%s kdh_mode%s chanKidx:%s" % (kdl_mode.values, kdh_mode.values, str(chanKIdx[-1])[:10]))
     log.info("time:%0.2f kdl_mode:%s kdh_mode%s chanKidx:%s" % (time.time()-time_s ,kdl_mode.values, kdh_mode.values, str(chanKIdx[-1])[:10]))
-    print((kdl_mode.values,np.median(kdl_mode.values), kdh_mode.values,np.median(kdh_modekdh_mode.values), str(chanKIdx[-1])[:10],start_dt))
+    print((kdl_mode.values,np.median(kdl_mode.values), kdh_mode.values,np.median(kdh_mode.values), str(chanKIdx[-1])[:10],start_dt))
     # lkdl, lkdlidx = LIS(kdl)
     # lkdh, lkdhidx = LIS(kdh)
     # log.debug("Lkdl:%s Lkdh:%s" % (len(kdl) - len(lkdl), len(kdh) - len(lkdh)))
@@ -692,7 +695,7 @@ def get_quotes_tdx(code, start=None, end=None, dl=120, resample='d', show_name=T
             h5_fname = 'sina_MultiIndex_data'
             h5_table = 'all_10'
             time_s = time.time()
-            h5 = h5a.load_hdf_db(h5_fname, table=h5_table, code_l=None, timelimit=False, dratio_limit=0.12)
+            h5 = h5a.load_hdf_db(h5_fname, table=h5_table, code_l=[code] if code else None, timelimit=False, dratio_limit=0.12)
             quotes = cct.get_limit_multiIndex_freq(h5, freq=resample.upper(), col='all', start=start, end=end, code=code)
             quotes = quotes.reset_index().set_index('ticktime')
             # period_stock_data['close'] = stock_data['close'].resample(period_type, how='last')
@@ -1244,6 +1247,7 @@ def show_chan_mpl_power(code, start_date=None, end_date=None, stock_days=60, res
         # plt.tight_layout()
         # plt.draw()
         plt.show()
+        plt.close(fig)
         # plt.show(block=False)
     #
 
@@ -2510,6 +2514,7 @@ def show_chan_mpl_fb(code, start_date, end_date, stock_days, resample, show_mpl=
         # plt.tight_layout()
         # plt.draw()
         plt.show()
+        plt.close(fig)
         # plt.show(block=False)
 
 import argparse

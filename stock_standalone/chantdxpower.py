@@ -221,7 +221,7 @@ def show_chan_mpl_tdx(code, start_date=None, end_date=None, stock_days=60, resam
             if len(biIdxc) == 0:
                 return biIdx
             # print "biIdxc:", [round(k_data_c.high[x], 2) for x in biIdxc], [str(k_data_c.index[x])[:10] for x in biIdxc]
-            xdIdxc, xdTypec = chan.parse2Xianduan(biIdxc, chanKc, least_windows=1 if least_khl_num > 0 else 0)
+            xdIdxc, xdTypec = chan.parse2Xianduan(biIdxc, chanKc, least_windows=1 if least_khl_num > 0 else 0)[:2]
             biIdxc = con2Cxianduan(stock, k_data_c, chanKc, frsBiTypec, biIdxc, end_date, cur_ji + 1, recursion=True,resample=resample)
             # print "xdIdxc:%s xdTypec:%s biIdxc:%s" % (xdIdxc, xdTypec, biIdxc)
             if len(xdIdxc) == 0:
@@ -543,7 +543,7 @@ def show_chan_mpl_tdx(code, start_date=None, end_date=None, stock_days=60, resam
     kdh_mode = dataframe_mode_round(kdh)
 
     log.info("time:%0.2f kdl_mode:%s kdh_mode%s chanKidx:%s" % (time.time()-time_s ,kdl_mode.values, kdh_mode.values, str(chanKIdx[-1])[:10]))
-    print((kdl_mode.values,np.median(kdl_mode.values), kdh_mode.values,np.median(kdh_modekdh_mode.values), str(chanKIdx[-1])[:10],start_dt))
+    print((kdl_mode.values,np.median(kdl_mode.values), kdh_mode.values,np.median(kdh_mode.values), str(chanKIdx[-1])[:10],start_dt))
 
 def get_quotes_tdx(code, start=None, end=None, dl=120, resample='d', show_name=True,df=None):
 
@@ -665,7 +665,7 @@ def show_chan_mpl_power(code, start_date=None, end_date=None, stock_days=60, res
             if len(biIdxc) == 0:
                 return biIdx
             # print "biIdxc:", [round(k_data_c.high[x], 2) for x in biIdxc], [str(k_data_c.index[x])[:10] for x in biIdxc]
-            xdIdxc, xdTypec = chan.parse2Xianduan(biIdxc, chanKc, least_windows=1 if least_khl_num > 0 else 0)
+            xdIdxc, xdTypec = chan.parse2Xianduan(biIdxc, chanKc, least_windows=1 if least_khl_num > 0 else 0)[:2]
             biIdxc = con2Cxianduan(stock, k_data_c, chanKc, frsBiTypec, biIdxc, end_date, cur_ji + 1, recursion=True,resample=resample)
             # print "xdIdxc:%s xdTypec:%s biIdxc:%s" % (xdIdxc, xdTypec, biIdxc)
             if len(xdIdxc) == 0:
@@ -1122,7 +1122,7 @@ def show_chan_mpl_fb(code, start_date, end_date, stock_days, resample, show_mpl=
             biIdxc, frsBiTypec = chan.parse2ChanBi(fenTypesc, fenIdxc, chanKc, least_khl_num=least_khl_num - 1)
             if len(biIdxc) == 0:
                 return biIdx
-            xdIdxc, xdTypec = chan.parse2Xianduan(biIdxc, chanKc, least_windows=1 if least_khl_num > 0 else 0)
+            xdIdxc, xdTypec = chan.parse2Xianduan(biIdxc, chanKc, least_windows=1 if least_khl_num > 0 else 0)[:2]
             biIdxc = con2Cxianduan(stock, k_data_c, chanKc, frsBiTypec, biIdxc, end_date, cur_ji + 1, recursion=True, res_type=res_type)
             if len(xdIdxc) == 0:
                 return biIdx
@@ -1404,6 +1404,7 @@ if __name__ == "__main__":
                     show_chan_mpl_power(args.code, args.start, args.end, args.dl, args.dtype, show_mpl = False,
                                         least_init = args.least, chanK_flag = args.chanK_flag, fb_show = args.fb)
                 cct.sleep(0.1)
+            elif code.startswith('w') or code.startswith('a'):
                 blkname = '077.blk'
                 block_path = tdd.get_tdx_dir_blocknew() + blkname
                 args=cct.writeArgmain().parse_args(code.split())

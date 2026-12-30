@@ -103,21 +103,22 @@ for %%P in (%PROGRAMS%) do (
 )
 
 
-cd "D:\MacTools\WorkFile\WorkSpace\pyQuant3\stock"
-set WORKDIR=%CD%
-echo 当前目录: %WORKDIR%
-
-REM dataBarFeed 目录启动 chantdxpower
-if exist "%WORKDIR%\dataBarFeed\chantdxpower.exe" (
+REM stock_standalone 目录启动 chantdxpower
+if exist "%WORKDIR%\chantdxpower.exe" (
     echo 启动 EXE: chantdxpower.exe
-    call :LAUNCH "%WORKDIR%\dataBarFeed" "chantdxpower.exe"
-) else if exist "%WORKDIR%\dataBarFeed\chantdxpower.py" (
+    call :LAUNCH "%WORKDIR%" "chantdxpower.exe"
+) else if exist "%WORKDIR%\chantdxpower.py" (
     echo 启动 Python: chantdxpower.py
-    call :LAUNCH "%WORKDIR%\dataBarFeed" "C:\Users\Johnson\miniconda3\python.exe chantdxpower.py"
+    call :LAUNCH "%WORKDIR%" "C:\Users\Johnson\miniconda3\python.exe chantdxpower.py"
 ) else (
     echo ERROR: 找不到 chantdxpower.exe 或 chantdxpower.py
 )
 timeout /t 5 /nobreak >nul
+
+
+cd "D:\MacTools\WorkFile\WorkSpace\pyQuant3\stock"
+set WORKDIR=%CD%
+echo 当前目录: %WORKDIR%
 
 REM webTools 目录启动 ths-tdx-web
 if exist "%WORKDIR%\webTools\ths-tdx-web.exe" (

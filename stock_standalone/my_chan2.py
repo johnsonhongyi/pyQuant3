@@ -257,6 +257,91 @@ def parse2Xianduan(biIdx, chanK, least_windows=3):
     
     return xdIdx, final_xdType, xfenTypes
 
+
+def parse2ChanXD(frsBiType, biIdx, chanK):
+    lenBiIdx = len(biIdx)
+    xdIdx = []
+    xfenTypes = []
+    if lenBiIdx == 0:
+        return xdIdx, xfenTypes
+    high_vals = chanK['high'].values
+    low_vals = chanK['low'].values
+    afIdx = 0
+
+    def refactorXd(txIdx, nxIdx):
+        xdIdxn = xdIdx
+        xfenTypesn = xfenTypes
+        if len(xdIdxn) == 0 or txIdx == -1 or nxIdx == -1:
+            return 0, xdIdxn, xfenTypesn
+        for m in range(-len(xdIdxn) + 1, 1)[1::2]:
+            k = -m
+            if (xfenTypesn[k] == -1 and low_vals[xdIdxn[k]] < low_vals[nxIdx]) \
+                    or (xfenTypesn[k] == 1 and high_vals[xdIdxn[k]] > high_vals[nxIdx]):
+                for n in range(-len(xdIdxn) + 1, m):
+                    xfenTypesn.pop()
+                    xdIdxn.pop()
+                xdIdxn.append(txIdx)
+                xfenTypesn.append(-xfenTypesn[len(xfenTypes) - 1])
+                return biIdx.index(txIdx), xdIdxn, xfenTypesn
+        xdIdxn = []
+        xfenTypesn = []
+        return biIdx.index(nxIdx), xdIdxn, xfenTypesn
+
+    def judgeBreak(fenType, afPrice, idx):
+        return (fenType == -1 and afPrice < low_vals[idx]) \
+            or (fenType == 1 and afPrice > high_vals[idx])
+
+    for i, idx in enumerate(biIdx):
+        if afIdx < 0:
+            break
+        fenType = 1 if (frsBiType == 1 and i % 2 == 1) or (frsBiType == -1 and i % 2 == 0) \
+            else -1
+        if i < afIdx:
+            continue
+        afPrice = 0 if fenType == -1 else 10000
+        tongxiang_price_ = 10000 - afPrice
+        nixiang_idx, tongxiang_idx = -1, -1
+        i_continued = False
+        for j in range(i + 1, lenBiIdx)[0::2]:
+            if (fenType == -1 and tongxiang_price_ > low_vals[biIdx[j - 1]]) \
+                    or (fenType == 1 and tongxiang_price_ < high_vals[biIdx[j - 1]]):
+                tongxiang_price_ = high_vals[biIdx[j - 1]] if fenType == 1 else low_vals[biIdx[j - 1]]
+                tongxiang_idx = biIdx[j - 1]
+            if judgeBreak(fenType, tongxiang_price_, idx) and idx != tongxiang_idx:
+                afIdx, xdIdx, xfenTypes = refactorXd(tongxiang_idx, nixiang_idx)
+                i_continued = True
+                break
+            if (fenType == -1 and high_vals[biIdx[j]] > afPrice) or (fenType == 1 and low_vals[biIdx[j]] < afPrice):
+                afPrice = high_vals[biIdx[j]] if fenType == -1 else low_vals[biIdx[j]]
+                nixiang_idx = biIdx[j]
+                if j - i <= 2:
+                    continue
+                if len(xdIdx) == 0:
+                    if judgeBreak(fenType, tongxiang_price_, idx):
+                        i_continued = True
+                        break
+                    xfenTypes.append(fenType)
+                    xdIdx.append(idx)
+                    xdIdx.append(biIdx[j])
+                    xfenTypes.append(-fenType)
+                else:
+                    xfenTypes.append(-xfenTypes[len(xfenTypes) - 1])
+                    xdIdx.append(biIdx[j])
+                afIdx = j
+                i_continued = True
+                break
+            else:
+                continue
+        if not i_continued and len(xdIdx) > 0:
+            last_idx = xdIdx.pop()
+            last_type = xfenTypes[len(xfenTypes) - 1]
+            for j in range(biIdx.index(last_idx), len(biIdx))[2::2]:
+                if judgeBreak(last_type, low_vals[biIdx[j]] if last_type == -1 else high_vals[biIdx[j]], last_idx):
+                    last_idx = biIdx[j]
+            xdIdx.append(last_idx)
+            break
+    return xdIdx, xfenTypes
+
 # @nb.njit
 def fast_identify_central_areas(bi_idx, high, low):
     """
