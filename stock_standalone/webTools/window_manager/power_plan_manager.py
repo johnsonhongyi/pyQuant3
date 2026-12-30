@@ -1437,6 +1437,9 @@ class PowerPlanWorker(QThread):
         self._low_since_mono: Optional[float] = None
         self._eco_attempted_in_low: bool = False
         self._build_guard_active: bool = False
+        self._build_guard_last_seen_mono: Optional[float] = None
+        self._build_guard_last_proc: str = ""
+        self._build_guard_cooldown_sec: float = 60.0
         self._last_proc_eco_sweep_mono: float = 0.0
         self._last_proc_suspend_sweep_mono: float = 0.0
         self._intr_monitor: Optional[_InterruptRateMonitor] = None
@@ -1458,6 +1461,7 @@ class PowerPlanWorker(QThread):
         self._last_anomaly_sample_mono: float = 0.0
         self._next_anomaly_sample_mono: float = 0.0
         self._anomaly_state: str = "active"  # active | verifying_dwm | backoff | stopped
+        self._dwm_restart_grace_until_mono: float = 0.0
         self._anomaly_active_checks: int = 0
         self._anomaly_healthy_streak: int = 0
         self._anomaly_streak: int = 0
@@ -1725,11 +1729,15 @@ class PowerPlanWorker(QThread):
 
         self._dwm_auto_restart_done_in_low = True
         verify_delay = max(15.0, float(cfg.get("dwm_auto_restart_verify_delay_sec", 45.0)))
+        grace_sec = max(15.0, float(cfg.get("dwm_auto_restart_grace_sec", 15.0)))
+        # 开启伪输入屏蔽窗口：防止重启 dwm.exe 重建桌面/光标导致 idle_sec 归零，误判为动键鼠弹回双屏白灯
+        self._dwm_restart_grace_until_mono = now_mono + grace_sec
         try:
             ok, msg = self._dwm_restart_fn()
         except Exception as exc:
             ok, msg = False, str(exc)
         if not ok:
+            self._dwm_restart_grace_until_mono = 0.0
             self._emit_status_safe(f"⚠️ [低功耗自愈] 尝试自动重启 dwm.exe 失败: {msg}")
             return False
 
@@ -1947,8 +1955,12 @@ class PowerPlanWorker(QThread):
         cur_dt = now or datetime.datetime.now()
         now_mono = time.monotonic()
         idle_sec = float(self._get_idle())
-        # 切屏后 10s 伪输入屏蔽窗口：防止 SetDisplayConfig 重排光标导致 idle_sec 归零而回弹双屏
-        if self._display_eco is not None and self._display_eco.is_in_switch_grace(now_mono):
+        # 切屏后 10s / DWM 自愈重启后 15s 伪输入屏蔽窗口：防止重建桌面或光标重置导致 idle_sec 归零而回弹双屏
+        in_switch_grace = (
+            self._display_eco is not None and self._display_eco.is_in_switch_grace(now_mono)
+        )
+        in_dwm_grace = now_mono < float(getattr(self, "_dwm_restart_grace_until_mono", 0.0))
+        if in_switch_grace or in_dwm_grace:
             idle_sec = max(idle_sec, 9999.0)
         target, want, rule_name = _pmb.decide_power_plan_target(cur_dt, cfg, idle_sec)
         want = (want or (normal if target == "normal" else low)).lower()
@@ -1962,16 +1974,31 @@ class PowerPlanWorker(QThread):
                 target = "normal"
                 want = normal
                 rule_name = f"编译打包防降频:{build_proc}"
+                self._build_guard_last_seen_mono = now_mono
+                self._build_guard_last_proc = str(build_proc)
                 if not self._build_guard_active:
                     self._build_guard_active = True
                     self._emit_status_safe(
                         f"🛠️ [编译守卫] 检测到活跃的打包/编译进程 ({build_proc})，保持高性能模式直至构建完成"
                     )
+            elif (
+                self._build_guard_active
+                and self._build_guard_last_seen_mono is not None
+                and (now_mono - self._build_guard_last_seen_mono) < self._build_guard_cooldown_sec
+            ):
+                remain = max(1, int(round(self._build_guard_cooldown_sec - (now_mono - self._build_guard_last_seen_mono))))
+                target = "normal"
+                want = normal
+                rule_name = f"编译打包防降频冷却:{remain}s"
             elif self._build_guard_active:
                 self._build_guard_active = False
-                self._emit_status_safe("✅ [编译守卫] 打包/编译进程已结束，恢复自动节能策略")
+                self._build_guard_last_seen_mono = None
+                self._build_guard_last_proc = ""
+                self._emit_status_safe("✅ [编译守卫] 打包/编译进程已结束（冷却确认完成），恢复自动节能策略")
         elif self._build_guard_active:
             self._build_guard_active = False
+            self._build_guard_last_seen_mono = None
+            self._build_guard_last_proc = ""
             self._emit_status_safe("✅ [编译守卫] 打包/编译进程已结束，恢复自动节能策略")
         self._last_rule_name = rule_name or ""
 

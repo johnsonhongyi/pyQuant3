@@ -192,8 +192,9 @@ class TestLegionControllerAndWorker(unittest.TestCase):
         w.tick(night)
         self.assertEqual(modes[-1][0], 2)
 
-        # 结束编译回低功耗 -> 安静(1)
+        # 结束编译回低功耗 -> 安静(1)（需满 60s 编译守卫冷却期）
         build["proc"] = None
+        w._build_guard_cooldown_sec = 0.0
         w.tick(night)
         self.assertEqual(modes[-1][0], 1)
 

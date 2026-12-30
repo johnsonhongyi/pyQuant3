@@ -92,6 +92,15 @@ BUILD_GUARD_EXE_NAMES: frozenset[str] = frozenset({
     "cl.exe",
     "link.exe",
     "lld-link.exe",
+    "lld.exe",
+    "llvm-lib.exe",
+    "nmake.exe",
+    "ninja.exe",
+    "scons.exe",
+    "clcache.exe",
+    "sccache.exe",
+    "ccache.exe",
+    "zstd.exe",
     "pyinstaller.exe",
     "upx.exe",
 })
@@ -338,7 +347,7 @@ def _default_restore_eco(pid: int, orig_priority: int) -> bool:
 
 
 def _is_build_python_cmdline(cmdline: Any) -> Optional[str]:
-    """若 python 进程命令行正在执行 Nuitka / PyInstaller 打包（且非 pytest），返回标签。"""
+    """若 python 进程命令行正在执行 Nuitka / PyInstaller / SCons 打包（且非 pytest），返回标签。"""
     if not cmdline:
         return None
     if isinstance(cmdline, (list, tuple)):
@@ -347,8 +356,12 @@ def _is_build_python_cmdline(cmdline: Any) -> Optional[str]:
         text = str(cmdline).lower()
     if not text or "pytest" in text:
         return None
-    if "nuitka" in text:
+    if "nuitka" in text or "onefile-build" in text or "onefile_bootstrap" in text:
         return "nuitka(python.exe)"
+    if "scons" in text:
+        return "scons(python.exe)"
+    if "clcache" in text:
+        return "clcache(python.exe)"
     if "pyinstaller" in text:
         return "pyinstaller(python.exe)"
     return None

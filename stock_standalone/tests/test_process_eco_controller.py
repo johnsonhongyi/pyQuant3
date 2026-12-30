@@ -221,6 +221,15 @@ def test_detect_active_build_process_and_power_worker_guard():
     assert pec.detect_active_build_process(lambda: [
         {"pid": 14, "name": "python.exe", "cmdline": ["python.exe", "-m", "PyInstaller", "app.spec"]},
     ]) == "pyinstaller(python.exe)"
+    assert pec.detect_active_build_process(lambda: [
+        {"pid": 15, "name": "python.exe", "cmdline": ["python.exe", "scons.py", "-j16"]},
+    ]) == "scons(python.exe)"
+    assert pec.detect_active_build_process(lambda: [
+        {"pid": 16, "name": "python.exe", "cmdline": ["python.exe", r"D:\build\run_ats.onefile-build\helper.py"]},
+    ]) == "nuitka(python.exe)"
+    assert pec.detect_active_build_process(lambda: [
+        {"pid": 17, "name": "zstd.exe"},
+    ]) == "zstd.exe"
 
     # 2. ProcessEcoController 不节流 clang-cl 与 nuitka 进程
     with tempfile.TemporaryDirectory() as td:
@@ -285,14 +294,27 @@ def test_detect_active_build_process_and_power_worker_guard():
         use_trade_calendar=False,
         schedules=None,
     )
-    assert w.tick(now=_dt(2026, 12, 29, 22, 0)) == "normal"
-    assert active[0] == "normal-guid"
-    assert eco_events == []
+    from unittest import mock
 
-    building[0] = None
-    assert w.tick(now=_dt(2026, 12, 29, 22, 1)) == "low"
-    assert active[0] == "low-guid"
-    assert eco_events == ["enter"]
+    now = {"t": 100.0}
+    with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now["t"]):
+        assert w.tick(now=_dt(2026, 12, 29, 22, 0)) == "normal"
+        assert active[0] == "normal-guid"
+        assert eco_events == []
+
+        # Nuitka 阶段间隙 30s 未扫到子进程：处于 60s 退出防抖冷却期，继续保持高性能不切蓝灯
+        building[0] = None
+        now["t"] = 130.0
+        assert w.tick(now=_dt(2026, 12, 29, 22, 1)) is None
+        assert active[0] == "normal-guid"
+        assert eco_events == []
+        assert "冷却" in w._last_rule_name
+
+        # 冷却满 60s 后正式确认构建结束，恢复切回 low 并进 EcoQoS
+        now["t"] = 165.0
+        assert w.tick(now=_dt(2026, 12, 29, 22, 2)) == "low"
+        assert active[0] == "low-guid"
+        assert eco_events == ["enter"]
 
 
 def test_suspend_controller_whitelist_hardblock_and_sync():
@@ -589,3 +611,72 @@ def test_power_plan_dialog_scroll_area_and_suspend_whitelist_dialog(monkeypatch)
         ppd2._autofit_schedule_table_height()
         assert 80 <= ppd2.tbl_schedules.height() <= 320
         ppd2.close()
+
+
+def test_dwm_auto_restart_pseudo_input_grace_prevents_false_wake():
+    from unittest import mock
+
+    now = {"t": 100.0}
+    idle = {"v": 700.0}
+    active = ["low-guid"]
+    restarts = []
+
+    class _NoopEco:
+        def is_in_switch_grace(self, _m=None): return False
+        def is_in_remote_session(self): return False
+        def is_local_active_session(self): return True
+        def is_auto_switched_to_internal(self): return True
+        def can_auto_switch(self, _m=None): return False
+
+    w = ppm.PowerPlanWorker(
+        get_idle=lambda: idle["v"],
+        get_active=lambda: active[0],
+        set_active=lambda g: active.__setitem__(0, g) or True,
+        write_state=lambda **kw: True,
+        display_eco=_NoopEco(),
+        detect_build_proc=lambda: None,
+        interrupt_reader=lambda: 9000.0,
+        proc_cpu_sampler=lambda: (88.0, [("dwm.exe", 6380, 77.7, 120.0)]),
+        dwm_restart_fn=lambda: restarts.append(now["t"]) or (True, "ok"),
+        dwm_task_available_fn=lambda: True,
+    )
+    w.cfg = dict(
+        ppm.PowerPlanStore.DEFAULT_MACHINE_CONFIG,
+        enabled=True,
+        normal_guid="normal-guid",
+        low_guid="low-guid",
+        idle_minutes=1,
+        display_eco_enabled=False,
+        process_eco_enabled=False,
+        interrupt_alert_enabled=True,
+        interrupt_alert_threshold=5000,
+        cpu_alert_pct=80.0,
+        interrupt_alert_consecutive=3,
+        dwm_auto_restart_enabled=True,
+        dwm_auto_restart_cpu_pct=20.0,
+        dwm_auto_restart_verify_delay_sec=45.0,
+        high_perf_start="08:00",
+        high_perf_end="15:30",
+        high_perf_days=[0, 1, 2, 3, 4],
+        use_trade_calendar=False,
+        schedules=None,
+    )
+    night = _dt(2026, 12, 30, 18, 25)
+    with mock.patch.object(ppm.time, "monotonic", side_effect=lambda: now["t"]):
+        w.tick(night)
+        for t in (161.0, 222.0, 283.0):
+            now["t"] = t
+            w.tick(night)
+        assert restarts == [283.0]
+        assert w._anomaly_state == "verifying_dwm"
+
+        # 模拟重启 dwm.exe 后 5s 内光标/桌面重置导致 idle_sec 归零 -> 必须屏蔽，绝不切回 normal!
+        idle["v"] = 0.0
+        now["t"] = 288.0
+        assert w.tick(night) is None
+        assert active[0] == "low-guid"
+
+        # 屏蔽窗口 (15s) 过后若用户真的动了键鼠 -> 正常唤醒切回 normal
+        now["t"] = 300.0
+        assert w.tick(night) == "normal"
+        assert active[0] == "normal-guid"
