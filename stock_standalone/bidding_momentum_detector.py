@@ -231,6 +231,150 @@ def is_valid_sector_name(sec: Any) -> bool:
         return False
     return True
 
+_TICK_KLINE_DTYPE = np.dtype([
+    ("time", "<f8"),
+    ("open", "<f4"),
+    ("high", "<f4"),
+    ("low", "<f4"),
+    ("close", "<f4"),
+    ("volume", "<f4"),
+    ("amount", "<f4"),
+    ("turnover", "<f4"),
+    ("mask", "<u2"),
+])
+_TK_FIELD_BITS = {
+    "time": 1, "open": 2, "high": 4, "low": 8,
+    "close": 16, "volume": 32, "amount": 64, "turnover": 128,
+}
+_TK_STD_KEYS = tuple(_TK_FIELD_BITS.keys())
+
+
+class _CompactTickKlines:
+    """Compact structured NumPy ring buffer replacing deque[dict] in TickSeries.
+
+    Stores standard numeric kline fields in a lazily allocated ~42 bytes/bar
+    structured array and keeps rare extra/non-numeric fields in a sparse list.
+    Fully compatible with len(), bool(), maxlen, append(), clear(), indexing,
+    slicing, iteration, reversed(), and list(ts.klines).
+    """
+    __slots__ = ("_maxlen", "_arr", "_extras", "_head", "_count")
+
+    def __init__(self, maxlen: int = 30):
+        self._maxlen = max(1, int(maxlen))
+        self._arr = None
+        self._extras = None
+        self._head = 0
+        self._count = 0
+
+    @property
+    def maxlen(self) -> int:
+        return self._maxlen
+
+    def _ensure_arr(self):
+        if self._arr is None:
+            self._arr = np.zeros(self._maxlen, dtype=_TICK_KLINE_DTYPE)
+        return self._arr
+
+    def append(self, kline: dict) -> None:
+        if not isinstance(kline, dict):
+            return
+        arr = self._ensure_arr()
+        if self._count < self._maxlen:
+            slot = (self._head + self._count) % self._maxlen
+            self._count += 1
+        else:
+            slot = self._head
+            self._head = (self._head + 1) % self._maxlen
+
+        mask = 0
+        row = arr[slot]
+        extras = None
+        for k, v in kline.items():
+            bit = _TK_FIELD_BITS.get(k)
+            if bit is not None:
+                try:
+                    if v is not None:
+                        row[k] = float(v)
+                        mask |= bit
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            if extras is None:
+                extras = {}
+            extras[k] = v
+        row["mask"] = mask
+        if extras is not None:
+            if self._extras is None:
+                self._extras = [None] * self._maxlen
+            self._extras[slot] = extras
+        elif self._extras is not None:
+            self._extras[slot] = None
+
+    def clear(self) -> None:
+        self._head = 0
+        self._count = 0
+        self._arr = None
+        self._extras = None
+
+    def oldest_vol_amt(self) -> tuple:
+        if self._count == 0 or self._arr is None:
+            return 0.0, 0.0
+        row = self._arr[self._head]
+        mask = int(row["mask"])
+        vol = float(row["volume"]) if (mask & 32) else 0.0
+        close = float(row["close"]) if (mask & 16) else 0.0
+        if mask & 64:
+            amt = float(row["amount"])
+        elif mask & 128:
+            amt = float(row["turnover"])
+        else:
+            amt = vol * close
+        return vol, amt
+
+    def _slot_at(self, idx: int) -> int:
+        if idx < 0:
+            idx += self._count
+        if idx < 0 or idx >= self._count:
+            raise IndexError(idx)
+        return (self._head + idx) % self._maxlen
+
+    def _materialize(self, slot: int) -> dict:
+        row = self._arr[slot]
+        mask = int(row["mask"])
+        d = {}
+        for k in _TK_STD_KEYS:
+            if mask & _TK_FIELD_BITS[k]:
+                d[k] = float(row[k])
+        if self._extras is not None:
+            ex = self._extras[slot]
+            if ex:
+                d.update(ex)
+        return d
+
+    def __len__(self) -> int:
+        return self._count
+
+    def __bool__(self) -> bool:
+        return self._count > 0
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return [self._materialize(self._slot_at(i)) for i in range(*idx.indices(self._count))]
+        return self._materialize(self._slot_at(idx))
+
+    def __iter__(self):
+        if self._count == 0 or self._arr is None:
+            return
+        for i in range(self._count):
+            yield self._materialize((self._head + i) % self._maxlen)
+
+    def __reversed__(self):
+        if self._count == 0 or self._arr is None:
+            return
+        for i in range(self._count - 1, -1, -1):
+            yield self._materialize((self._head + i) % self._maxlen)
+
+
 class TickSeries:
     """
     单只个股的分钟 K 线滚动队列，外加基础统计缓存。
@@ -250,7 +394,7 @@ class TickSeries:
 
     def __init__(self, code: str, max_len: int = 30):
         self.code = code
-        self.klines: deque = deque(maxlen=max_len)
+        self.klines = _CompactTickKlines(maxlen=max_len)
         self.last_close: float = 0.0
         self.custom_cols: dict = {}
         self.last_high: float = 0.0
@@ -465,11 +609,14 @@ class TickSeries:
 
         # 如果队列满了，减去最老的统计
         if len(self.klines) == self.klines.maxlen:
-            oldest = self.klines[0]
-            v = float(oldest.get('volume', 0.0))
-            c = float(oldest.get('close', 0.0))
-            # [FIX] 减去时也要使用当时记录的金额逻辑，防止累计偏差
-            a = float(oldest.get('amount', oldest.get('turnover', v * c)))
+            if isinstance(self.klines, _CompactTickKlines):
+                v, a = self.klines.oldest_vol_amt()
+            else:
+                oldest = self.klines[0]
+                v = float(oldest.get('volume', 0.0))
+                c = float(oldest.get('close', 0.0))
+                # [FIX] 减去时也要使用当时记录的金额逻辑，防止累计偏差
+                a = float(oldest.get('amount', oldest.get('turnover', v * c)))
             self._total_vol -= v
             self._total_amt -= a
 

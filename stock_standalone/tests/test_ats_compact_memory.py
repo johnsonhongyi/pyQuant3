@@ -237,3 +237,120 @@ def test_clear_loaded_heavy_caches_clears_minute_ohlc_and_skip_working_set_trim(
 
     res = sys_utils.trim_process_working_set(collect_gc=True, tag='UT-NoTrim', trim_working_set=False)
     assert res['trimmed'] is False
+
+
+def test_kernel_indicator_cache_prunes_stale_days_and_caps_size():
+    from trading_kernel.kernel_service import TradingKernelService
+
+    svc = TradingKernelService.__new__(TradingKernelService)
+    svc._indicator_cache = {
+        ('000001', '2026-12-28'): {'ma5d': 10.0},
+        ('000002', '2026-12-29'): {'ma5d': 11.0},
+        ('000003', '2026-12-30'): {'ma5d': 12.0},
+        ('000004', '2026-12-30'): {'ma5d': 13.0},
+        ('000005', '2026-12-30'): {'ma5d': 14.0},
+    }
+    removed = svc._prune_indicator_cache('2026-12-30', max_size=2)
+    assert removed == 3
+    assert set(svc._indicator_cache.keys()) == {('000004', '2026-12-30'), ('000005', '2026-12-30')}
+
+
+def test_mp_init_utils_standalone_zero_heavy_imports():
+    import subprocess
+    code = (
+        "import sys; sys.path.insert(0, r'd:\\MacTools\\WorkFile\\WorkSpace\\pyQuant3\\stock_standalone'); "
+        "import mp_init_utils; assert callable(mp_init_utils.init_manager_process); "
+        "heavy = [m for m in ('pandas','numpy','PyQt6','tkinter','tables') if m in sys.modules]; "
+        "assert not heavy, heavy"
+    )
+    res = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stderr
+
+
+def test_set_window_opacity_safe_skips_redundant_opaque_call():
+    from tk_gui_modules.window_opacity import set_window_opacity_safe
+
+    class _DummyWin:
+        def __init__(self, op):
+            self._op = op
+            self.calls = []
+        def windowOpacity(self):
+            return self._op
+        def setWindowOpacity(self, v):
+            self.calls.append(v)
+            self._op = v
+        def testAttribute(self, _attr):
+            return False
+
+    w = _DummyWin(1.0)
+    assert set_window_opacity_safe(w, 1.0) is True
+    assert w.calls == []
+    assert set_window_opacity_safe(w, 0.35) is True
+    assert w.calls == [0.35]
+    assert set_window_opacity_safe(w, 0.35) is True
+    assert w.calls == [0.35]
+    assert set_window_opacity_safe(w, 1.0) is True
+    assert w.calls == [0.35, 1.0]
+
+
+def test_compact_tick_klines_lossless_and_ring_eviction():
+    from bidding_momentum_detector import TickSeries
+
+    ts = TickSeries('000001', max_len=3)
+    ts.push_kline({'time': 1.0, 'close': 10.0, 'volume': 100.0, 'amount': 1000.0, 'datetime': '09:31'})
+    ts.push_kline({'time': 2.0, 'close': 11.0, 'volume': 200.0, 'amount': 2200.0})
+    ts.push_kline({'time': 3.0, 'close': 12.0, 'volume': 300.0, 'amount': 3600.0})
+    assert len(ts.klines) == 3
+    assert abs(ts.vwap - (6800.0 / 600.0)) < 1e-4
+    # Push 4th bar -> evicts bar 1 (vol=100, amt=1000)
+    ts.push_kline({'time': 4.0, 'close': 13.0, 'volume': 400.0, 'amount': 5200.0})
+    assert len(ts.klines) == 3
+    assert abs(ts.vwap - ((2200.0 + 3600.0 + 5200.0) / 900.0)) < 1e-4
+    items = list(ts.klines)
+    assert [i['close'] for i in items] == [11.0, 12.0, 13.0]
+    assert ts.klines[-1].get('close') == 13.0
+    assert ts.klines[0].get('time') == 2.0
+    ts.klines.clear()
+    assert len(ts.klines) == 0
+    assert bool(ts.klines) is False
+
+
+def test_exhaustion_and_uptrend_slot_cache_caps_aligned_entries():
+    import numpy as np
+    from ats.fusion.tide_exhaustion_sprint import ExhaustionMatrix
+    from ats.fusion.tide_main_uptrend import MainUptrendMatrix, STAGE_NONE
+
+    base_codes = ('000001', '000002', '000003', '000004')
+    z = np.ones(4, dtype=np.float32)
+    b = np.zeros(4, dtype=bool)
+    ex = ExhaustionMatrix(
+        day='2026-12-30', codes=base_codes,
+        prev_close=z, prev_high=z, prev_low=z,
+        vwap_3d=z, vwap_5d=z, vwap_10d=z, vwap_20d=z,
+        ret5d=z, vol_shrink=z, body_shrink=z,
+        exhaustion_score=z, exhaustion_ok=b,
+    )
+    ex.aligned_to(('000001', '000002'))
+    ex.aligned_to(('000002', '000003'))
+    ex.aligned_to(('000003', '000004'))
+    ex_aligned = [k for k in ex._slot_cache if isinstance(k, tuple) and k and k[0] == 'aligned']
+    assert len(ex_aligned) <= 2
+
+    u8 = np.zeros(4, dtype=np.uint8)
+    i16 = np.zeros(4, dtype=np.int16)
+    up = MainUptrendMatrix(
+        day='2026-12-30', codes=base_codes,
+        prev_close=z, prev_high=z, prev_low=z,
+        ma5=z, ma10=z, ma20=z, ma60=z,
+        ma20_slope5=z, ma20_slope10=z, ma_spread_pct=z,
+        above_ma20_10d=u8, low60=z, low20=z, low10=z,
+        high20_prev=z, high60=z, days_from_low60=i16,
+        ret_from_low60=z, ret20=z, trend_r2_20=z,
+        vol_expand_ratio=z, higher_low_ok=b,
+        daily_stage=np.full(4, STAGE_NONE, dtype=np.uint8), daily_score=z,
+    )
+    up.aligned_to(('000001', '000002'))
+    up.aligned_to(('000002', '000003'))
+    up.aligned_to(('000003', '000004'))
+    up_aligned = [k for k in up._slot_cache if isinstance(k, tuple) and k and k[0] == 'aligned']
+    assert len(up_aligned) <= 2

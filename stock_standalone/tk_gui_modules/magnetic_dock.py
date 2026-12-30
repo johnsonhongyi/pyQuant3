@@ -30,6 +30,7 @@ import weakref
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 
 logger = logging.getLogger(__name__)
 
@@ -1418,7 +1419,7 @@ def _create_qt_dock_handle_class():
             if self.isVisible() and _win32_handle_is_frontmost(int(self.winId())):
                 return
             if not self.isVisible():
-                self.setWindowOpacity(0.96 if self._hovered else 0.86)
+                set_window_opacity_safe(self, 0.96 if self._hovered else 0.86)
                 self.show()
             if not _ensure_qt_window_visible(self):
                 return
@@ -1444,7 +1445,7 @@ def _create_qt_dock_handle_class():
 
         def enterEvent(self, event) -> None:  # noqa: N802
             self._hovered = True
-            self.setWindowOpacity(0.98)
+            set_window_opacity_safe(self, 0.98)
             self.update()
             adapter = self._adapter_ref()
             if adapter is None or not adapter._is_left_mouse_down():
@@ -1454,7 +1455,7 @@ def _create_qt_dock_handle_class():
         def leaveEvent(self, event) -> None:  # noqa: N802
             self._hovered = False
             self._hover_expand_timer.stop()
-            self.setWindowOpacity(0.86)
+            set_window_opacity_safe(self, 0.86)
             self.update()
             super().leaveEvent(event)
 
@@ -2036,7 +2037,7 @@ class QtMagneticDockAdapter:
             w.setGeometry(qrect)
             self._flush_programmatic_move_events(w)
         if w.windowOpacity() != 1.0:
-            w.setWindowOpacity(1.0)
+            set_window_opacity_safe(w, 1.0)
 
     def detect_and_snap(self, force_nearest: bool = False, check_user_drag_flag: bool = False) -> Optional[str]:
         """检测窗口是否靠近当前屏幕四个安全边框之一并自动贴边入组。"""
@@ -2110,7 +2111,7 @@ class QtMagneticDockAdapter:
             w._last_show_time = time.time()
             if target_rect == client_rect:
                 if w.windowOpacity() != 1.0:
-                    w.setWindowOpacity(1.0)
+                    set_window_opacity_safe(w, 1.0)
             else:
                 self._apply_geometry(target_rect, animate=not force_nearest, duration=180, snap_feedback=True)
             hover_timer = getattr(w, "hover_timer", None)
@@ -2313,7 +2314,7 @@ class QtMagneticDockAdapter:
         if was_hidden or geometry_changed:
             self._flush_programmatic_move_events(w)
         if w.windowOpacity() != 1.0:
-            w.setWindowOpacity(1.0)
+            set_window_opacity_safe(w, 1.0)
         if not _ensure_qt_window_visible(w):
             w.is_hidden_state = was_hidden
             self.group_pinned_open = False
@@ -2675,7 +2676,7 @@ class QtMagneticDockAdapter:
                     w.show()
                 w.anchor_edge = None
                 w.normal_geometry = None
-                w.setWindowOpacity(1.0)
+                set_window_opacity_safe(w, 1.0)
             if old_group[1]:
                 self.manager.refresh_group(*old_group)
 
@@ -2742,7 +2743,7 @@ class QtMagneticDockAdapter:
         w._has_hovered_since_show = False
         w.leave_ticks = 0
         self._arm_move_guard(expected_rect=rect)
-        w.setWindowOpacity(1.0)
+        set_window_opacity_safe(w, 1.0)
         if maximized:
             w.showMaximized()
         elif hidden and w.anchor_edge:

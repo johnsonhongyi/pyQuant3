@@ -39,6 +39,7 @@ from ats.ui.styles import (
 from ats.ui.favorite_panel import get_ats_extra_cols
 from ats.hot_sector_engine import HotSectorEngine, is_valid_sector_name
 from JohnsonUtil import commonTips as cct
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 
 logger = LoggerFactory.getLogger(__name__)
 _CONFIG_FILE_LOCK = threading.RLock()
@@ -1085,7 +1086,7 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
                 if self.stays_on_top or restore_state.get("stays_on_top", False):
                     self.anchor_edge = None
                     self.is_hidden_state = False
-                    self.setWindowOpacity(1.0)
+                    set_window_opacity_safe(self, 1.0)
                 else:
                     self.anchor_edge = restore_state.get("anchor_edge")
                 self.setGeometry(rx, ry, rw, rh)
@@ -1693,7 +1694,7 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
             self.snap_timer.stop()
             self.hover_ticks = 0
             self.leave_ticks = 0
-            self.setWindowOpacity(1.0)
+            set_window_opacity_safe(self, 1.0)
         set_seamless_stay_on_top(self, self.stays_on_top)
         self._save_window_states()
 
@@ -3363,9 +3364,9 @@ class HotSectorLeaderboardDialog(QWidget, WindowMixin):
         def on_finished():
             self._in_snap_action = False
             if self.is_hidden_state:
-                self.setWindowOpacity(0.35)
+                set_window_opacity_safe(self, 0.35)
             else:
-                self.setWindowOpacity(1.0)
+                set_window_opacity_safe(self, 1.0)
             self._save_window_states(is_open=True)
 
         self.anim_group.finished.connect(on_finished)

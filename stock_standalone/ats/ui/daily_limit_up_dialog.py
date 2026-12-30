@@ -49,6 +49,7 @@ from ats.ui.styles import (
 from ats.ui.favorite_panel import get_ats_extra_cols
 from ats.limit_up_engine import LimitUpEngine, get_ats_custom_extra_cols, extract_turnover_rate
 from JohnsonUtil import commonTips as cct
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 
 logger = LoggerFactory.getLogger(__name__)
 _CONFIG_FILE_LOCK = threading.RLock()
@@ -571,11 +572,11 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
                 self.anchor_edge = None
                 self.is_hidden_state = False
                 self.setGeometry(rx, ry, rw, rh)
-                self.setWindowOpacity(1.0)
+                set_window_opacity_safe(self, 1.0)
             else:
                 self.anchor_edge = state.get("anchor_edge")
                 self.setGeometry(rx, ry, rw, rh)
-                self.setWindowOpacity(1.0)
+                set_window_opacity_safe(self, 1.0)
                 is_hidden = state.get("is_hidden", state.get("is_hidden_state", False))
                 self._magnetic_dock.prepare_restored_dock(is_hidden)
                 if not is_hidden and self.anchor_edge in ("top", "bottom", "left", "right"):
@@ -4082,7 +4083,7 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
                 self.show_normal_position()
             self.anchor_edge = None
             self.normal_geometry = None
-            self.setWindowOpacity(1.0)
+            set_window_opacity_safe(self, 1.0)
         else:
             if hasattr(self, 'hover_timer') and self.hover_timer:
                 self.hover_timer.start()
@@ -4115,9 +4116,9 @@ class DailyLimitUpDialog(QWidget, WindowMixin):
         def on_finished():
             self._in_snap_action = False
             if self.is_hidden_state:
-                self.setWindowOpacity(0.35)
+                set_window_opacity_safe(self, 0.35)
             else:
-                self.setWindowOpacity(1.0)
+                set_window_opacity_safe(self, 1.0)
             self._save_window_states(is_open=True)
                 
         self.anim_group.finished.connect(on_finished)

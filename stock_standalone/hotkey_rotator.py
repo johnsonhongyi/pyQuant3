@@ -4,6 +4,8 @@
 完全独立于 Tkinter 的 GIL，在任何时候实现零卡顿、瞬时响应。
 """
 import os
+for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_blas_var, "1")
 import sys
 import time
 import json

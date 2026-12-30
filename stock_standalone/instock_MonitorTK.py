@@ -26,17 +26,7 @@ except Exception:
     pass
 import multiprocessing as mp
 
-def init_manager_process():
-    import signal
-    try:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        if hasattr(signal, "SIGBREAK"):
-            signal.signal(signal.SIGBREAK, signal.SIG_IGN)
-        if sys.platform.startswith("win"):
-            import ctypes
-            ctypes.windll.kernel32.SetConsoleCtrlHandler(None, True)
-    except Exception:
-        pass
+from mp_init_utils import init_manager_process
 
 def _prepare_spawn_process_dpi():
     # The previous child bootstrap initialized DPI before entering its target.
@@ -4910,6 +4900,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                     hp = getattr(fs, "hot_pool", None) if fs is not None else None
                     if hp is not None and hasattr(hp, "compact_cold_history"):
                         details["hp_compacted"] = int(hp.compact_cold_history() or 0)
+                    tv3 = getattr(strat, "_tide_v3_worker", None)
+                    tv3_src = getattr(tv3, "source", None) if tv3 is not None else None
+                    if tv3_src is not None and hasattr(tv3_src, "release_memory"):
+                        tv3_src.release_memory()
+                        details["tide_v3"] = "released"
                 ctx_mod = sys.modules.get("ats.fusion.context")
                 if ctx_mod is not None:
                     ctx_inst = getattr(ctx_mod, "_CTX", None)

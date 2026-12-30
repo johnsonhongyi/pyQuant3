@@ -97,6 +97,7 @@ from ats.ui.styles import (
 )
 from global_favorites import GlobalFavoriteManager
 from tk_gui_modules.window_mixin import WINDOW_CONFIG_FILE, WindowMixin
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 
 logger = logging.getLogger(__name__)
 
@@ -3742,7 +3743,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 self.snap_timer.stop()
             if hasattr(self, "hover_timer") and self.hover_timer:
                 self.hover_timer.stop()
-            self.setWindowOpacity(1.0)
+            set_window_opacity_safe(self, 1.0)
         else:
             if hasattr(self, "hover_timer") and self.hover_timer:
                 self.hover_timer.start()
@@ -3869,9 +3870,9 @@ class FusionLadderDialog(QWidget, WindowMixin):
         def on_finished():
             self._in_snap_action = False
             if self.is_hidden_state:
-                self.setWindowOpacity(0.35)
+                set_window_opacity_safe(self, 0.35)
             else:
-                self.setWindowOpacity(1.0)
+                set_window_opacity_safe(self, 1.0)
             self._save_window_states(is_open=True)
 
         self.anim_group.finished.connect(on_finished)
@@ -3962,7 +3963,7 @@ class FusionLadderDialog(QWidget, WindowMixin):
                 self.normal_geometry = None
                 if hasattr(self, "_magnetic_dock") and self._magnetic_dock:
                     self._magnetic_dock.hide_handle_only()
-                self.setWindowOpacity(1.0)
+                set_window_opacity_safe(self, 1.0)
             if event and event.type() == QEvent.Type.ActivationChange:
                 if self.isActiveWindow() and getattr(self, "is_hidden_state", False):
                     self._is_auto_popping = True

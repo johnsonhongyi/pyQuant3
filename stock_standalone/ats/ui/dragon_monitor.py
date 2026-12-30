@@ -24,6 +24,7 @@ from tk_gui_modules.qt_table_utils import NumericTableWidgetItem
 from logger_utils import LoggerFactory
 from ats.ui.styles import COLOR_UP, COLOR_DOWN, COLOR_INFO, COLOR_ACCENT, COLOR_WARN, auto_fit_columns_once, setup_header_persistence, bind_top_shortcut, set_seamless_stay_on_top
 from JohnsonUtil import commonTips as cct
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 
 logger = LoggerFactory.getLogger(__name__)
 _CONFIG_FILE_LOCK = threading.RLock()
@@ -187,11 +188,11 @@ class DragonLeaderMonitorDialog(QDialog, WindowMixin):
                     self.anchor_edge = None
                     self.is_hidden_state = False
                     self.setGeometry(rx, ry, rw, rh)
-                    self.setWindowOpacity(1.0)
+                    set_window_opacity_safe(self, 1.0)
                 else:
                     self.anchor_edge = restore_state.get("anchor_edge")
                     self.setGeometry(rx, ry, rw, rh)
-                    self.setWindowOpacity(1.0)
+                    set_window_opacity_safe(self, 1.0)
                     is_hidden = restore_state.get("is_hidden_state", False)
                     self._magnetic_dock.prepare_restored_dock(is_hidden)
             except Exception as e:
@@ -389,7 +390,7 @@ class DragonLeaderMonitorDialog(QDialog, WindowMixin):
                 self.hover_timer.stop()
             self.hover_ticks = 0
             self.leave_ticks = 0
-            self.setWindowOpacity(1.0)
+            set_window_opacity_safe(self, 1.0)
         else:
             if hasattr(self, 'hover_timer') and self.hover_timer:
                 self.hover_timer.start()
@@ -1029,9 +1030,9 @@ class DragonLeaderMonitorDialog(QDialog, WindowMixin):
         def on_finished():
             self._in_snap_action = False
             if self.is_hidden_state:
-                self.setWindowOpacity(0.35)
+                set_window_opacity_safe(self, 0.35)
             else:
-                self.setWindowOpacity(1.0)
+                set_window_opacity_safe(self, 1.0)
             self._save_window_states(is_open=True)
                 
         self.anim_group.finished.connect(on_finished)

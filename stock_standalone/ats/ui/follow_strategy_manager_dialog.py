@@ -94,6 +94,7 @@ from ats.execution_follow.replay_evaluator import (
     run_replay_scorecard,
 )
 from ats.execution_follow.strategy_base import StrategyRegistry, get_strategy_registry
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 
 logger = logging.getLogger("ats.follow_strategy_ui")
 
@@ -3148,7 +3149,7 @@ class FollowStrategyManagerDialog(QWidget):
             self.anchor_edge = None
             self.normal_geometry = None
             self.is_hidden_state = False
-            self.setWindowOpacity(1.0)
+            set_window_opacity_safe(self, 1.0)
         self.stays_on_top = enable
         try:
             from ats.ui.styles import set_seamless_stay_on_top

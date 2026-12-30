@@ -74,6 +74,7 @@ from ats.market_regime_and_trap_evaluator import (
 )
 from ats.today_buyable_selector import build_today_buyable_candidates
 from ats.unified_signal_ledger import get_unified_ledger
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 
 logger = logging.getLogger("ats.command_center")
 
@@ -2260,7 +2261,7 @@ class CommandCenterDialog(QWidget):
             self.anchor_edge = None
             self.normal_geometry = None
             self.is_hidden_state = False
-            self.setWindowOpacity(1.0)
+            set_window_opacity_safe(self, 1.0)
         self.stays_on_top = enable
         try:
             from ats.ui.styles import set_seamless_stay_on_top

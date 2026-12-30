@@ -17,6 +17,7 @@ from gui_utils import clamp_window_to_screens, ensure_window_restored_and_visibl
 from dpi_utils import get_windows_dpi_scale_factor
 from .gui_config import WINDOW_CONFIG_FILE, MONITOR_LIST_FILE
 from JohnsonUtil import LoggerFactory
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 # logger = LoggerFactory.getLogger("instock_TK.Window")
 logger = LoggerFactory.getLogger("instock_TK.Window")
 
@@ -854,7 +855,7 @@ class WindowMixin:
                                 win.setGeometry(x, y, w, h)
                             finally:
                                 win._in_snap_action = False
-                            win.setWindowOpacity(1.0)
+                            set_window_opacity_safe(win, 1.0)
                             win.hover_ticks = 0
                             win.leave_ticks = 0
                             import time

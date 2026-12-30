@@ -846,6 +846,22 @@ class TradingKernelService:
                 except Exception as e:
                     logger.error(f"[BgKernel] Failed to auto warm-up from {path}: {e}")
 
+    def _prune_indicator_cache(self, today_str: str = "", max_size: int = 6500) -> int:
+        """Drop stale cross-day keys and cap _indicator_cache to prevent 24x7 growth."""
+        removed = 0
+        if today_str:
+            stale = [
+                k for k in self._indicator_cache
+                if isinstance(k, tuple) and len(k) >= 2 and str(k[1]) != str(today_str)
+            ]
+            for k in stale:
+                self._indicator_cache.pop(k, None)
+            removed += len(stale)
+        while len(self._indicator_cache) > max_size:
+            self._indicator_cache.pop(next(iter(self._indicator_cache)), None)
+            removed += 1
+        return removed
+
     def warm_up_indicator_cache(self, df_all: pd.DataFrame):
         """
         早盘或初始化时，批量传入已经计算好特征的多股票 DataFrame (支持 MultiIndex 或单 index)，
@@ -855,6 +871,7 @@ class TradingKernelService:
             return
             
         today_str = datetime.now().strftime("%Y-%m-%d")
+        self._prune_indicator_cache(today_str)
         count = 0
         import re
         
@@ -1298,6 +1315,8 @@ class TradingKernelService:
                                     if feat.get('swl', 0.0) <= 0.0: feat['swl'] = feat['ma5d']
                                     
                                     self._indicator_cache[cache_key] = feat
+                                    if len(self._indicator_cache) > 6500:
+                                        self._prune_indicator_cache(today_str)
                                     safe_update_indicators(item_dict, feat)
                                     loaded_from_df_all = True
                         except Exception as e:
@@ -1385,6 +1404,8 @@ class TradingKernelService:
                                             if feat.get('swl', 0.0) <= 0.0: feat['swl'] = feat['ma5d']
                                             
                                             self._indicator_cache[cache_key] = feat
+                                            if len(self._indicator_cache) > 6500:
+                                                self._prune_indicator_cache(today_str)
                                             safe_update_indicators(item_dict, feat)
                                             loaded_from_h5 = True
                                             break
@@ -1403,6 +1424,8 @@ class TradingKernelService:
                                 feat = self._extract_indicators_from_df(df_hist)
                                 if feat:
                                     self._indicator_cache[cache_key] = feat
+                                    if len(self._indicator_cache) > 6500:
+                                        self._prune_indicator_cache(today_str)
                                     safe_update_indicators(item_dict, feat)
                     except Exception as e:
                         logger.error(f"[BgKernel] Failed to auto-enrich live indicators for {code}: {e}")

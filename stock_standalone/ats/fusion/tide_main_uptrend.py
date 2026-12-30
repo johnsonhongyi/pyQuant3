@@ -308,6 +308,9 @@ class MainUptrendMatrix:
             source_last_date=self.source_last_date,
             is_full=self.is_full,
         )
+        aligned_keys = [k for k in self._slot_cache if isinstance(k, tuple) and k and k[0] == "aligned"]
+        while len(aligned_keys) >= 2:
+            self._slot_cache.pop(aligned_keys.pop(0), None)
         self._slot_cache[cache_key] = aligned
         return aligned
 

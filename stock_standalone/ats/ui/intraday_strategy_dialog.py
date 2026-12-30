@@ -77,6 +77,7 @@ from ats.tdx_realtime_fetcher import (
 from ats.ui.styles import apply_dark_theme, DARK_THEME_QSS, bind_top_shortcut, set_seamless_stay_on_top
 from signal_types import SignalPoint, SignalType, SignalSource
 from ats.ui.ats_window_manager import get_ordered_screens
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 
 
 def _slice_cached_preview_frame(code: str, frame: pd.DataFrame, mode: str) -> Optional[Tuple[pd.DataFrame, float, float, float, float, float]]:
@@ -9543,9 +9544,9 @@ class SBCIntradayChartDialog(QWidget):
         def on_finished():
             self._in_snap_action = False
             if self.is_hidden_state:
-                self.setWindowOpacity(0.35)
+                set_window_opacity_safe(self, 0.35)
             else:
-                self.setWindowOpacity(1.0)
+                set_window_opacity_safe(self, 1.0)
             self._save_sbc_geometry()
 
         self.anim_group.finished.connect(on_finished)
@@ -13249,12 +13250,12 @@ def _restore_single_sbc_window_item(parent_win, item: dict, data: dict):
                 if saved_hidden:
                     dlg.hide_to_edge()
                 else:
-                    dlg.setWindowOpacity(1.0)
+                    set_window_opacity_safe(dlg, 1.0)
             else:
                 dlg.anchor_edge = None
                 dlg.normal_geometry = None
                 dlg.is_hidden_state = False
-                dlg.setWindowOpacity(1.0)
+                set_window_opacity_safe(dlg, 1.0)
 
             if hasattr(dlg, 'set_period_mode'):
                 dlg.set_period_mode(saved_period, reload=True, save=False)
@@ -13417,7 +13418,7 @@ class _SBCWindowProxy:
                     self.dlg._zoom2x_restore_geometry = None
                     if hasattr(self.dlg, "_update_zoom_2x_btn_style"):
                         self.dlg._update_zoom_2x_btn_style()
-                self.dlg.setWindowOpacity(1.0)
+                set_window_opacity_safe(self.dlg, 1.0)
                 self.dlg.move(pos_x, pos_y)
                 # 🚀 性能优化：重排平铺时由外层统一落盘，严禁在循环内对每个窗口重复写盘与频繁激活
                 if activate:

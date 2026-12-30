@@ -32,6 +32,7 @@ from ats.ui.styles import (
 from logger_utils import LoggerFactory
 from JohnsonUtil import commonTips as cct
 from ats.opening_bubble_engine import get_opening_bubble_engine
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 
 logger = LoggerFactory.getLogger(__name__)
 _CONFIG_FILE_LOCK = threading.RLock()
@@ -341,7 +342,7 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
         self._is_auto_popping = False
         
         if self.stays_on_top:
-            self.setWindowOpacity(1.0)
+            set_window_opacity_safe(self, 1.0)
         
         # 悬停与离开监控定时器 (默认保持停止，仅在贴边或隐藏感应态激活，0 额外开销)
         self.hover_timer = QTimer(self)
@@ -467,7 +468,7 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
                 self.hover_timer.stop()
             self.hover_ticks = 0
             self.leave_ticks = 0
-            self.setWindowOpacity(1.0)
+            set_window_opacity_safe(self, 1.0)
         else:
             if hasattr(self, 'hover_timer') and self.hover_timer:
                 self.hover_timer.start()
@@ -514,9 +515,9 @@ class DistributionDetailsDialog(QDialog, WindowMixin):
         def on_finished():
             self._in_snap_action = False
             if self.is_hidden_state:
-                self.setWindowOpacity(0.35)
+                set_window_opacity_safe(self, 0.35)
             else:
-                self.setWindowOpacity(1.0)
+                set_window_opacity_safe(self, 1.0)
             self._save_window_states(is_open=True)
                 
         self.anim_group.finished.connect(on_finished)
@@ -1446,11 +1447,11 @@ class DistributionBarChart(QWidget):
                     dialog.anchor_edge = None
                     dialog.is_hidden_state = False
                     dialog.setGeometry(rx, ry, rw, rh)
-                    dialog.setWindowOpacity(1.0)
+                    set_window_opacity_safe(dialog, 1.0)
                 else:
                     dialog.anchor_edge = restore_state.get("anchor_edge")
                     dialog.setGeometry(rx, ry, rw, rh)
-                    dialog.setWindowOpacity(1.0)
+                    set_window_opacity_safe(dialog, 1.0)
                     # 恢复隐藏状态：使用统一自适应置顶把手条，避免推到屏幕外不可见/穿屏
                     is_hidden = restore_state.get("is_hidden_state", False)
                     dialog._magnetic_dock.prepare_restored_dock(is_hidden)

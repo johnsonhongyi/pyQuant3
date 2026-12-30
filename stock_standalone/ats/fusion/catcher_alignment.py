@@ -3311,6 +3311,8 @@ class CatcherAlignmentEngine:
         if new_handoffs:
             if emit_events:
                 self._v3_handoff_events.extend(new_handoffs)
+                if len(self._v3_handoff_events) > 64:
+                    del self._v3_handoff_events[:-32]
             last_h = new_handoffs[-1]
             self._v3_last_handoff_text = (
                 f"🌊接替:{last_h.get('new_sector', '')}({float(last_h.get('new_compact_fs', 0.0)):.0f})"

@@ -53,6 +53,7 @@ from global_favorites import GlobalFavoriteManager
 from ats.ui.base_table import send_to_linkage
 from JohnsonUtil import commonTips as cct
 from logger_utils import LoggerFactory
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 
 logger = LoggerFactory.getLogger("SectorRotationMinerDialog")
 
@@ -862,7 +863,7 @@ class SectorRotationMinerDialog(QDialog, WindowMixin):
                 self.show_normal_position()
             self.anchor_edge = None
             self.normal_geometry = None
-            self.setWindowOpacity(1.0)
+            set_window_opacity_safe(self, 1.0)
         else:
             if hasattr(self, 'hover_timer') and self.hover_timer and self.anchor_edge:
                 self.hover_timer.start()
@@ -2092,9 +2093,9 @@ class SectorRotationMinerDialog(QDialog, WindowMixin):
         def on_finished():
             self._in_snap_action = False
             if getattr(self, "is_hidden_state", False):
-                self.setWindowOpacity(0.35)
+                set_window_opacity_safe(self, 0.35)
             else:
-                self.setWindowOpacity(target_opacity)
+                set_window_opacity_safe(self, target_opacity)
             self._save_current_filter_and_view_state()
 
         self.anim_group.finished.connect(on_finished)

@@ -57,6 +57,7 @@ from ats.session_snapshot import SessionSnapshot
 from ats.ledger_update_service import LedgerUpdateService
 from ats.ui.ats_window_manager import ATSWindowManager
 from JohnsonUtil import commonTips as cct
+from tk_gui_modules.window_opacity import set_window_opacity_safe
 
 
 class LedgerUpdateWorker(QThread):
@@ -878,7 +879,7 @@ class StockDetailDialog(QDialog):
                 self.hover_timer.stop()
             self.hover_ticks = 0
             self.leave_ticks = 0
-            self.setWindowOpacity(1.0)
+            set_window_opacity_safe(self, 1.0)
         else:
             if hasattr(self, 'hover_timer') and self.hover_timer:
                 self.hover_timer.start()
@@ -1756,9 +1757,9 @@ class StockDetailDialog(QDialog):
             self._in_snap_action = False
             # 动画结束时做状态对齐安全保护
             if self.is_hidden_state:
-                self.setWindowOpacity(0.35)
+                set_window_opacity_safe(self, 0.35)
             else:
-                self.setWindowOpacity(1.0)
+                set_window_opacity_safe(self, 1.0)
                 
         self.anim_group.finished.connect(on_finished)
         self.anim_group.start()
