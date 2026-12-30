@@ -890,6 +890,14 @@ class HotPoolState:
                 if all_inert:
                     new_rows = new_rows[-keep_none_days:]
             self.observation_history[code] = new_rows
+        if compacted > 0 or not hasattr(self.observation_history, "frozen_row_bytes"):
+            try:
+                from ats.fusion.hot_pool_history_store import CompactObservationHistory
+                self.observation_history = CompactObservationHistory.from_dict(
+                    self.observation_history, cur_day
+                )
+            except Exception as _e_coh:
+                logger.debug("CompactObservationHistory build skipped: %s", _e_coh)
         return compacted
 
     @_state_locked

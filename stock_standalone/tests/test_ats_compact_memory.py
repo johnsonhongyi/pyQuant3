@@ -354,3 +354,114 @@ def test_exhaustion_and_uptrend_slot_cache_caps_aligned_entries():
     up.aligned_to(('000003', '000004'))
     up_aligned = [k for k in up._slot_cache if isinstance(k, tuple) and k and k[0] == 'aligned']
     assert len(up_aligned) <= 2
+
+
+def test_compact_observation_history_lossless_and_mutable_hot_tier():
+    from ats.fusion.hot_pool_history_store import CompactObservationHistory
+    from ats.snapshot_codec import _FrozenSnapshot, thaw
+
+    raw = {
+        '000001': [
+            {
+                'trade_date': '2026-12-28',
+                'first_ts': 1700000000.0,
+                'last_ts': 1700003600.0,
+                'first_qualified_ts': 0.0,
+                'supported_bars': 12,
+                'peak_score': 65.5,
+                'last_price': 10.25,
+                'score': 60.0,
+                'stage': 'RECLAIM',
+                'source': 'live_snapshot',
+                'qualified': True,
+                'open_low_intraday_confirmed': True,
+                'open_low_latest_held': False,
+                'open_low_verified': True,
+                'open_low_proxy': False,
+                'open_low_close_held': None,
+                'open_low_close_ts': 0.0,
+                'sources': ['live_snapshot'],
+                'open_low_by_quality': {'verified:v2:["live"]': {'confirmed': True, 'close_held': None, 'close_ts': 0.0}},
+                'changes': [{'ts': 1700000000.0, 'stage': 'RECLAIM', 'score': 60.0}],
+                'strength': {'stage': 'RECLAIM', 'score': 60.0, 'qualified': True, 'reason': 'qualified', 'cost_aligned': True},
+            }
+        ],
+        '000002': [
+            {
+                'trade_date': '2026-12-30',
+                'first_ts': 1700100000.0,
+                'last_ts': 1700100060.0,
+                'stage': 'NONE',
+                'qualified': False,
+                'open_low_close_held': False,
+            }
+        ],
+    }
+    coh = CompactObservationHistory.from_dict(raw, current_trade_date='2026-12-30')
+    assert coh.cold_code_count == 1
+    assert coh.hot_code_count == 1
+    # Read-only lookup must NOT promote cold stock into _hot
+    r1 = coh.get('000001')
+    assert coh.cold_code_count == 1
+    assert r1[0]['open_low_close_held'] is None
+    assert r1[0]['qualified'] is True
+    assert r1[0]['strength']['reason'] == 'qualified'
+    assert r1[0]['changes'] == raw['000001'][0]['changes']
+    assert coh == raw
+    # Frozen snapshot roundtrip reusing cold marshal bytes
+    snap1 = _FrozenSnapshot({'observation_history': coh, 'last_valid_ts': 1.0})
+    snap2 = _FrozenSnapshot({'observation_history': coh, 'last_valid_ts': 2.0})
+    assert snap1.history['000001'].digest == snap2.history['000001'].digest
+    assert snap1.history['000001'].data is snap2.history['000001'].data
+    thawed = thaw(snap1, 'marshal-history-v1')
+    assert thawed['observation_history']['000001'][0]['stage'] == 'RECLAIM'
+    # setdefault promotes cold stock for in-place mutation
+    mut = coh.setdefault('000001', [])
+    mut.append({'trade_date': '2026-12-30', 'stage': 'BREAKOUT'})
+    assert coh.hot_code_count == 2
+    assert len(coh['000001']) == 2
+
+
+def test_downcast_df_float64_safe_preserves_timestamps_and_large_values():
+    import numpy as np
+    from data_utils import downcast_df_float64_safe
+
+    df = pd.DataFrame({
+        'close': np.array([10.5, 11.2], dtype=np.float64),
+        'ma5d': np.array([10.1, 10.8], dtype=np.float64),
+        'amount': np.array([1e8, 2e8], dtype=np.float64),
+        'vol': np.array([50000.0, 60000.0], dtype=np.float64),
+        'big_metric': np.array([2e6, 3e6], dtype=np.float64),
+        'ticktime_num': np.array([1.7e9, 1.7e9 + 60], dtype=np.float64),
+    })
+    df.attrs['quote_batch_id'] = ('s1', 1, 2, 3)
+    out = downcast_df_float64_safe(df)
+    assert out['close'].dtype == np.float32
+    assert out['ma5d'].dtype == np.float32
+    assert out['amount'].dtype == np.float64
+    assert out['vol'].dtype == np.float64
+    assert out['big_metric'].dtype == np.float64
+    assert out['ticktime_num'].dtype == np.float64
+    assert out.attrs.get('quote_batch_id') == ('s1', 1, 2, 3)
+
+
+def test_hotkey_subprocess_process_lifecycle_and_early_route():
+    from mp_init_utils import HotkeySubprocessProcess, build_hotkey_rotator_cmd
+
+    cmd = build_hotkey_rotator_cmd('INFO')
+    assert '--hotkey-rotator' in cmd
+    assert 'INFO' in cmd
+
+    proc = HotkeySubprocessProcess(level_val='WARN')
+    assert proc.pid is None
+    assert proc.is_alive() is False
+
+
+def test_tide_source_live_frames_by_day_evicts_old_days():
+    from ats.fusion.market_tide import TideSource
+
+    src = TideSource(max_cached_days=2)
+    df = pd.DataFrame({'ticktime': ['2026-12-28 09:31:00'], 'close': [10.0]}, index=['000001'])
+    for d in ('2026-12-25', '2026-12-26', '2026-12-27', '2026-12-28'):
+        src._remember_live_frame(d, df, 1.0)
+    assert sorted(src._live_frames_by_day.keys()) == ['2026-12-27', '2026-12-28']

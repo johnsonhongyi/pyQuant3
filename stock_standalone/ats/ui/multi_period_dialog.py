@@ -7,6 +7,8 @@ and linkage with external terminals.
 
 import sys
 import os
+for _blas_var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_blas_var, "1")
 
 # 允许单独运行此脚本，将项目根目录加入 sys.path（打包环境下跳过工作目录切换，由 get_app_root 统一接管）
 if __name__ == "__main__":

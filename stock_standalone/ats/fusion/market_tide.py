@@ -2614,6 +2614,10 @@ class TideSource:
         buf.append((sub, float(now)))
         if len(buf) > 4:
             del buf[:-4]
+        keep_days = max(int(getattr(self, 'max_cached_days', 2)), 2)
+        if len(self._live_frames_by_day) > keep_days:
+            for old_day in sorted(self._live_frames_by_day.keys())[:-keep_days]:
+                self._live_frames_by_day.pop(old_day, None)
 
     def refresh(self, requested, frame=None, force_snapshot: bool = False, *, now_ts=None, publish=True):
         now = time.time() if now_ts is None else float(now_ts)

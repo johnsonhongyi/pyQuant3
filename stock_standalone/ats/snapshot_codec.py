@@ -69,6 +69,10 @@ def freeze_state(state):
         started = time.perf_counter()
         try:
             borrowed = state._snapshot_dict()
+            oh = borrowed.get("observation_history")
+            if hasattr(oh, "to_plain_dict"):
+                borrowed = dict(borrowed)
+                borrowed["observation_history"] = oh.to_plain_dict()
             try:
                 frozen, codec = marshal.dumps(borrowed, 4), "marshal"
             except ValueError:
@@ -120,12 +124,27 @@ def _parts_digest(base, items):
 class _FrozenSnapshot:
     """Detached row blocks; the pipe may omit only acknowledged exact matches."""
     def __init__(self, data):
+        from collections.abc import Mapping as _Mapping
         base = dict(data)
         history = base.pop("observation_history")
-        if not isinstance(history, dict) or any(not isinstance(code, str) for code in history):
+        if not isinstance(history, _Mapping) or any(not isinstance(code, str) for code in history):
             raise ValueError("history requires the legacy codec")
         self.base = marshal.dumps(base, 4)
-        self.history = {code: _FrozenRows(marshal.dumps(rows, 4)) for code, rows in history.items()}
+        frozen_getter = getattr(history, "frozen_row_bytes", None)
+        built_history = {}
+        if callable(frozen_getter):
+            for code in history:
+                cached_pair = frozen_getter(code)
+                if cached_pair is not None:
+                    fr = _FrozenRows.__new__(_FrozenRows)
+                    fr.data, fr.digest = cached_pair
+                    built_history[code] = fr
+                else:
+                    built_history[code] = _FrozenRows(marshal.dumps(history[code], 4))
+        else:
+            for code, rows in history.items():
+                built_history[code] = _FrozenRows(marshal.dumps(rows, 4))
+        self.history = built_history
         self.content_digest = _parts_digest(self.base, ((code, row.digest) for code, row in self.history.items()))
 
     def __len__(self):

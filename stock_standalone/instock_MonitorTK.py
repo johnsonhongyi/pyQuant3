@@ -9,6 +9,12 @@ if __name__ == "__main__" and sys.argv[1:] == ["--snapshot-worker"]:
     from ats.snapshot_codec import worker_main
     sys.exit(worker_main())
 
+# Early-route HotkeyRotatorProcess before multiprocessing.spawn or heavy GUI/pandas imports.
+if __name__ == "__main__" and len(sys.argv) >= 2 and sys.argv[1] == "--hotkey-rotator":
+    from hotkey_rotator import main as _hotkey_rotator_main
+    _lvl = sys.argv[2] if len(sys.argv) >= 3 else "WARN"
+    sys.exit(_hotkey_rotator_main(_lvl) or 0)
+
 # Allow frozen TK EXE to run headless DB hygiene & T+1/T+3 settlement directly via CLI.
 if __name__ == "__main__" and any(
     arg in ("--db-hygiene", "-db-hygiene", "--hygiene-clean", "-hygiene-clean")
@@ -3613,13 +3619,12 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                 if not isinstance(level_val, str):
                     level_val = "INFO"
 
-                self._hotkey_process = mp.Process(
-                    target=hotkey_rotator.main,
-                    args=(level_val,),
+                from mp_init_utils import HotkeySubprocessProcess
+                self._hotkey_process = HotkeySubprocessProcess(
+                    level_val=level_val,
                     name="HotkeyRotatorProcess",
-                    daemon=True
                 )
-                logger.warning(f"⚡ [Rotator] Spawning HotkeyRotatorProcess with args: level_val={level_val} (daemon=True)")
+                logger.warning(f"⚡ [Rotator] Spawning early-routed HotkeyRotatorProcess with args: level_val={level_val}")
                 self._hotkey_process.start()
                 self._hotkey_process_started = True
                 self._last_rotator_spawn_t = time.time()
@@ -10548,12 +10553,11 @@ class StockMonitorApp(DPIMixin, WindowMixin, TreeviewMixin, tk.Tk):
                         if not isinstance(level_val, str):
                             level_val = "INFO"
 
-                        # C. 新建多进程 (禁止 daemon=True，Nuitka Windows GUI multiprocess 必须为 False)
-                        new_hp = mp.Process(
-                            target=hotkey_rotator.main,
-                            args=(level_val,),
+                        # C. 使用早分流轻量独立子进程，彻底绕开 multiprocessing.spawn 重型导入
+                        from mp_init_utils import HotkeySubprocessProcess
+                        new_hp = HotkeySubprocessProcess(
+                            level_val=level_val,
                             name="HotkeyRotatorProcess",
-                            daemon=False
                         )
                         
                         # D. 回调至主线程启动与挂载 (多进程 start 属于 GUI 环境高危操作，必须调度回主线程执行)

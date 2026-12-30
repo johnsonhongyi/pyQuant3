@@ -578,7 +578,41 @@ def complete_indicators_pipeline(
     
     if logger:
         logger.debug(f'[complete_indicators_pipeline] resample={resample} elapsed={time.time() - time_sum:.2f}s')
-    return top_all
+    return downcast_df_float64_safe(top_all)
+
+
+_F64_KEEP_SUBSTRINGS = ("time", "ts", "amount", "vol", "capital", "obv", "code")
+
+
+def downcast_df_float64_safe(df: pd.DataFrame) -> pd.DataFrame:
+    """Safely downcast bounded float64 indicator columns to float32 (~40% smaller).
+
+    Skips timestamps, volume/amount/capital/OBV columns, and any column whose
+    finite max magnitude reaches >= 1e6. Preserves df.attrs intact.
+    """
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return df
+    try:
+        attrs = dict(getattr(df, "attrs", None) or {})
+        for col in df.columns:
+            ser = df[col]
+            if not isinstance(ser, pd.Series) or ser.dtype != np.float64:
+                continue
+            cname = str(col).lower()
+            if any(tok in cname for tok in _F64_KEEP_SUBSTRINGS):
+                continue
+            arr = ser.to_numpy(copy=False)
+            finite = np.isfinite(arr)
+            if finite.any():
+                max_abs = float(np.max(np.abs(arr[finite])))
+                if max_abs >= 1e6:
+                    continue
+            df[col] = arr.astype(np.float32, copy=False)
+        if attrs:
+            df.attrs.update(attrs)
+    except Exception:
+        pass
+    return df
 
 
 def build_hma_and_trendscore_noVol(

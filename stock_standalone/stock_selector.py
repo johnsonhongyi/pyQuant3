@@ -111,9 +111,19 @@ class StockSelector:
         if base_df.empty:
             return self.df_all_realtime.copy()
         
-        # 4. 结合逻辑：以实时数据 (rt_df) 为准，补齐/更新指标
+        # 4. 结合逻辑：以实时数据 (rt_df) 为准，仅切片同步所需列，避免深拷贝全部 400+ 列宽表
         try:
-            rt_df = self.df_all_realtime.copy()
+            _needed_sync = [
+                'trade', 'price', 'percent', 'change_pct',
+                'vol', 'amount', 'ratio', 'high', 'low', 'open',
+                'lastp1d', 'last6vol', 'lastbuy', 'category',
+                'volume', 'close', 'buy', 'lastp', 'llastp', 'couts',
+                'lasth1d', 'lastl1d', 'lasto1d', 'lastp2d',
+                'lasth2d', 'lastl2d', 'lasto2d', 'lastp3d',
+                'ma5d', 'ma51d', 'code',
+            ]
+            _slice_cols = [c for c in _needed_sync if c in self.df_all_realtime.columns]
+            rt_df = self.df_all_realtime.loc[:, _slice_cols].copy() if _slice_cols else self.df_all_realtime.copy()
             # [FIX] 避免 index 名与 column 名冲突
             if rt_df.index.name == 'code':
                 rt_df.index.name = 'code_rt_idx'
@@ -131,25 +141,7 @@ class StockSelector:
             base_df['code'] = base_df['code'].apply(lambda x: str(x).zfill(6))
             rt_df['code'] = rt_df['code'].apply(lambda x: str(x).zfill(6))
             
-            # [SYNC-PRIORITY] 定义需要从实时数据中强制同步/覆盖的指标列
-            # sync_cols = ['trade', 'price', 'percent', 'change_pct', 'vol', 'amount', 'ratio', 'high', 'low', 'open', 'lastp1d', 'last6vol', 'lastbuy',
-            #         'volume', 'close', 'buy', 'lastp', 'llastp', 'couts'
-            #         ]
-            sync_cols = [
-                # --- 同步 / 展示 ---
-                'trade', 'price', 'percent', 'change_pct',
-                'vol', 'amount', 'ratio', 'high', 'low', 'open',
-                'lastp1d', 'last6vol', 'lastbuy','category',
-
-                # --- calc_indicators 输入依赖 ---
-                'volume', 'close', 'buy', 'lastp', 'llastp', 'couts',
-                
-                # --- [NEW] 重心与历史因子同步 (用于超短结构) ---
-                'lasth1d', 'lastl1d', 'lasto1d', 'lastp2d',
-                'lasth2d', 'lastl2d', 'lasto2d', 'lastp3d',
-                'ma5d', 'ma51d',
-            ]
-            sync_cols = [c for c in sync_cols if c in rt_df.columns]
+            sync_cols = [c for c in _needed_sync if c != 'code' and c in rt_df.columns]
             
             # 剔除基础数据中的旧列，防止 merge 产生重复或后缀列
             base_df_clean = base_df.drop(columns=[c for c in sync_cols if c in base_df.columns])
