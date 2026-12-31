@@ -1,14 +1,5 @@
 @echo off
-if defined _BATCH_CP65001_INIT goto :_CP65001_READY
-chcp | findstr /c:"65001" >nul 2>&1
-if not errorlevel 1 goto :_CP65001_READY
-setlocal
-set "_BATCH_CP65001_INIT=1"
 chcp 65001 >nul
-cmd /d /c ""%~f0" %*"
-set "_RC=%ERRORLEVEL%"
-exit /b %_RC%
-:_CP65001_READY
 setlocal enabledelayedexpansion
 
 :: ================================================================================
@@ -21,9 +12,10 @@ setlocal enabledelayedexpansion
 
 title PyInstaller 批量打包调度中心
 
-:: 基础工程目录与产物目录
+:: 基础工程目录、产物目录与生产环境自动部署目录 (可在此随时快速变更)
 set "ROOT_DIR=D:\MacTools\WorkFile\WorkSpace\pyQuant3\stock_standalone"
 set "DIST_DIR=%ROOT_DIR%\dist"
+set "DEPLOY_DIR=D:\JohnsonProgram\instockMonitorTK"
 
 :: 自动定位各个子批处理所在目录
 set "CMD_BASE_DIR=%~dp0"
@@ -76,6 +68,9 @@ echo   [扩展模块与完整打包]
 echo     [7] manage    - 窗口管理器 (instock-pyinstall-manage-exe.cmd)
 echo     [8] all+      - 完整全量打包 【TK + ATS + POP + MULTI + MANAGE】
 echo.
+echo   [部署工具]
+echo     [9] deploy    - 一键部署最新产物到生产环境 (!DEPLOY_DIR!)
+echo.
 echo     [0] exit      - 退出
 echo ================================================================================
 echo 提示: 支持直接输入序号[如 1 或 5 或 6]，也支持输入模块名称[如 ats 或 all]，
@@ -102,6 +97,11 @@ for %%A in (!NORMALIZED_ARGS!) do (
     if /i "!ARG!"=="exit" goto :QUIT
     if /i "!ARG!"=="quit" goto :QUIT
     if /i "!ARG!"=="q" goto :QUIT
+
+    if /i "!ARG!"=="9" goto :DO_DEPLOY_LATEST
+    if /i "!ARG!"=="deploy" goto :DO_DEPLOY_LATEST
+    if /i "!ARG!"=="--deploy" goto :DO_DEPLOY_LATEST
+    if /i "!ARG!"=="d" goto :DO_DEPLOY_LATEST
 
     if /i "!ARG!"=="1" set "RUN_LIST=!RUN_LIST! ats"
     if /i "!ARG!"=="ats" set "RUN_LIST=!RUN_LIST! ats"
@@ -219,7 +219,79 @@ if exist "!TEMP_SUMMARY!" del /f /q "!TEMP_SUMMARY!" >nul 2>&1
 :AFTER_SUMMARY
 echo 统计摘要已追加至历史日志: !SUMMARY_LOG!
 echo.
+if !SUCCESS_COUNT! LEQ 0 (
+    echo [提示] 本次没有成功构建的产物，跳过自动部署。
+    echo.
+    pause
+    goto :eof
+)
+call :PROMPT_AND_DEPLOY
+echo.
 pause
+goto :eof
+
+:: ================================================================================
+:: 内部子例程: 15秒倒计时询问并自动部署到生产环境
+:: ================================================================================
+:PROMPT_AND_DEPLOY
+echo ================================================================================
+echo [自动部署] 生产环境目标目录: !DEPLOY_DIR!
+echo [自动部署] 本次成功可部署产物: !SUCCESS_COUNT! 个
+echo --------------------------------------------------------------------------------
+if "!DRY_RUN!"=="1" (
+    echo [DRY-RUN 演练] 跳过 15 秒等待及实际停用进程/覆盖部署。
+    for /L %%I in (1,1,!PLAN_COUNT!) do (
+        if "!RES_%%I_STATUS!"=="成功" (
+            echo   [DRY-RUN] 模拟停用进程: !RES_%%I_EXE!
+            echo   [DRY-RUN] 模拟复制: !DIST_DIR!\!RES_%%I_EXE! -^> !DEPLOY_DIR!\!RES_%%I_EXE!
+        )
+    )
+    goto :eof
+)
+choice /c YN /n /t 15 /d N /m "是否在 15 秒内自动停用运行程序并部署到生产环境? [Y=部署 / N=退出, 15秒无操作自动退出]: "
+if errorlevel 2 (
+    echo [自动部署] 已取消部署 ^(用户选择退出或超时无操作^)。
+    goto :eof
+)
+if not exist "!DEPLOY_DIR!" (
+    echo [自动部署] 目标目录不存在，正在创建: !DEPLOY_DIR!
+    mkdir "!DEPLOY_DIR!" >nul 2>&1
+    if errorlevel 1 (
+        echo [错误] 无法创建生产环境目录: !DEPLOY_DIR!
+        goto :eof
+    )
+)
+echo.
+echo [自动部署] 开始停用运行中的程序并部署...
+set "DEPLOY_OK=0"
+set "DEPLOY_FAIL=0"
+for /L %%I in (1,1,!PLAN_COUNT!) do (
+    if "!RES_%%I_STATUS!"=="成功" (
+        set "D_EXE=!RES_%%I_EXE!"
+        set "D_SRC=!DIST_DIR!\!D_EXE!"
+        set "D_DST=!DEPLOY_DIR!\!D_EXE!"
+        if exist "!D_SRC!" (
+            echo   [*] 正在检查并停用进程: !D_EXE! ...
+            taskkill /f /im "!D_EXE!" >nul 2>&1
+            timeout /t 2 /nobreak >nul
+            echo   [*] 正在复制产物: !D_SRC! -^> !D_DST!
+            copy /y "!D_SRC!" "!D_DST!" >nul
+            if errorlevel 1 (
+                echo   [失败] 部署失败 ^(请检查文件是否仍被占用^): !D_EXE!
+                set /A "DEPLOY_FAIL+=1"
+            ) else (
+                echo   [成功] 已部署: !D_DST!
+                set /A "DEPLOY_OK+=1"
+            )
+        ) else (
+            echo   [跳过] 未找到构建产物: !D_SRC!
+            set /A "DEPLOY_FAIL+=1"
+        )
+    )
+)
+echo --------------------------------------------------------------------------------
+echo [自动部署完成] 成功: !DEPLOY_OK! 个 ｜ 失败: !DEPLOY_FAIL! 个 ｜ 目标: !DEPLOY_DIR!
+echo ================================================================================
 goto :eof
 
 :: ================================================================================
@@ -388,3 +460,106 @@ goto :eof
 :QUIT
 echo [已退出批量打包调度中心]
 exit /b 0
+
+:: ================================================================================
+:: 内部子例程: 一键部署最新构建产物到生产环境
+:: ================================================================================
+:DO_DEPLOY_LATEST
+echo.
+echo ================================================================================
+echo          【一键部署模式】部署最新 PyInstaller 构建产物到生产环境
+echo ================================================================================
+echo 源产物目录  : !DIST_DIR!
+echo 目标生产目录: !DEPLOY_DIR!
+echo --------------------------------------------------------------------------------
+set "LATEST_LIST=instock_MonitorTK.exe ATS_Terminal.exe 人气共振2.22.exe MultiPeriodTester.exe manage_window_layout.exe"
+set "FOUND_COUNT=0"
+for %%F in (!LATEST_LIST!) do (
+    if exist "!DIST_DIR!\%%F" (
+        set /A "FOUND_COUNT+=1"
+        set "DEPLOY_ITEM_!FOUND_COUNT!=%%F"
+        call :CALC_FILE_SIZE "!DIST_DIR!\%%F"
+        for %%T in ("!DIST_DIR!\%%F") do echo   [!FOUND_COUNT!] %%F  [!RET_FILE_SIZE!]  时间: %%~tT
+    )
+)
+if !FOUND_COUNT! EQU 0 (
+    echo [提示] 在 !DIST_DIR! 中未找到任何可部署的 exe 产物。
+    echo.
+    pause
+    goto :eof
+)
+echo --------------------------------------------------------------------------------
+if "!DRY_RUN!"=="1" (
+    echo [DRY-RUN 演练] 跳过实际停用进程与覆盖部署。
+    for /L %%I in (1,1,!FOUND_COUNT!) do (
+        set "D_EXE=!DEPLOY_ITEM_%%I!"
+        echo   [DRY-RUN] 模拟停用进程: !D_EXE!
+        echo   [DRY-RUN] 模拟复制: !DIST_DIR!\!D_EXE! -^> !DEPLOY_DIR!\!D_EXE!
+    )
+    echo.
+    pause
+    goto :eof
+)
+set "DEPLOY_SEL="
+set /p "DEPLOY_SEL=请输入要部署的序号 [如 1 或 1,2 或 1 2 3；Y/all=全部部署；回车/N=取消]: "
+if "!DEPLOY_SEL!"=="" (
+    echo [一键部署] 已取消部署 ^(未输入选择^)。
+    goto :eof
+)
+set "DEPLOY_SEL=!DEPLOY_SEL:,= !"
+set "DEPLOY_SEL=!DEPLOY_SEL:;= !"
+set "DEPLOY_TARGETS="
+for %%S in (!DEPLOY_SEL!) do (
+    if /i "%%S"=="N" goto :CANCEL_DEPLOY_LATEST
+    if /i "%%S"=="0" goto :CANCEL_DEPLOY_LATEST
+    if /i "%%S"=="q" goto :CANCEL_DEPLOY_LATEST
+    if /i "%%S"=="Y" (
+        set "DEPLOY_TARGETS="
+        for /L %%I in (1,1,!FOUND_COUNT!) do set "DEPLOY_TARGETS=!DEPLOY_TARGETS! %%I"
+    ) else if /i "%%S"=="all" (
+        set "DEPLOY_TARGETS="
+        for /L %%I in (1,1,!FOUND_COUNT!) do set "DEPLOY_TARGETS=!DEPLOY_TARGETS! %%I"
+    ) else (
+        if defined DEPLOY_ITEM_%%S set "DEPLOY_TARGETS=!DEPLOY_TARGETS! %%S"
+    )
+)
+if "!DEPLOY_TARGETS!"=="" (
+    echo [一键部署] 未识别到有效的部署序号，已取消。
+    goto :eof
+)
+if not exist "!DEPLOY_DIR!" (
+    echo [一键部署] 目标目录不存在，正在创建: !DEPLOY_DIR!
+    mkdir "!DEPLOY_DIR!" >nul 2>&1
+    if errorlevel 1 (
+        echo [错误] 无法创建生产环境目录: !DEPLOY_DIR!
+        goto :eof
+    )
+)
+set "DEPLOY_OK=0"
+set "DEPLOY_FAIL=0"
+for %%I in (!DEPLOY_TARGETS!) do (
+    set "D_EXE=!DEPLOY_ITEM_%%I!"
+    if exist "!DIST_DIR!\!D_EXE!" (
+        echo   [*] 正在检查并停用进程: !D_EXE! ...
+        taskkill /f /im "!D_EXE!" >nul 2>&1
+        timeout /t 2 /nobreak >nul
+        echo   [*] 正在复制产物: !DIST_DIR!\!D_EXE! -^> !DEPLOY_DIR!\!D_EXE!
+        copy /y "!DIST_DIR!\!D_EXE!" "!DEPLOY_DIR!\!D_EXE!" >nul
+        if errorlevel 1 (
+            echo   [失败] 部署失败 ^(请检查文件是否仍被占用^): !D_EXE!
+            set /A "DEPLOY_FAIL+=1"
+        ) else (
+            echo   [成功] 已部署: !DEPLOY_DIR!\!D_EXE!
+            set /A "DEPLOY_OK+=1"
+        )
+    )
+)
+echo --------------------------------------------------------------------------------
+echo [一键部署完成] 成功: !DEPLOY_OK! 个 ｜ 失败: !DEPLOY_FAIL! 个 ｜ 目标: !DEPLOY_DIR!
+echo ================================================================================
+echo.
+pause
+goto :eof
+:CANCEL_DEPLOY_LATEST
+echo [一键部署] 已取消部署。
+goto :eof
