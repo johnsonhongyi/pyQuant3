@@ -246,6 +246,8 @@ _STATE_CN: Dict[str, str] = {
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "daily_soft_budget": 300,
+    "reserved_high_score_min": 75.0,
+    "reserved_daily_cap": 100,
     "window_60s_max": 12,
     "window_600s_max": 60,
     "macro_ebb_cooldown_sec": 90.0,
@@ -330,6 +332,7 @@ SUPPRESSION_CODE_CN: Dict[str, str] = {
 
 _INT_CONFIG_BOUNDS: Dict[str, Tuple[int, int]] = {
     "daily_soft_budget": (10, 5000),
+    "reserved_daily_cap": (0, 1000),
     "window_60s_max": (1, 120),
     "window_600s_max": (1, 600),
     "macro_ebb_daily_cap": (1, 200),
@@ -344,6 +347,7 @@ _FLOAT_CONFIG_BOUNDS: Dict[str, Tuple[float, float]] = {
     "threshold_green": (30.0, 95.0),
     "threshold_yellow": (30.0, 95.0),
     "threshold_red": (30.0, 95.0),
+    "reserved_high_score_min": (55.0, 95.0),
     "red_chase_penalty": (0.0, 40.0),
     "red_defensive_penalty": (0.0, 40.0),
     "st_non_holding_penalty": (0.0, 40.0),
@@ -370,6 +374,16 @@ _EMIT_KIND_CN: Dict[str, str] = {
     "GROUP_EBB_WARN": "群退",
     "MACRO_EBB_SUMMARY": "批退",
 }
+
+_CORE_PRIORITY_SOURCES: frozenset[str] = frozenset({
+    "龙头突击",
+    "梯度热榜",
+    "潮汐主升结构",
+    "潮汐钟摆V3",
+    "潮汐超跌反攻",
+    "潮汐生态接替",
+    "潮汐板块轮转",
+})
 
 
 def _sanitize_config_updates(updates: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -939,6 +953,7 @@ class SignalConvergenceHub:
         self._emit_timestamps_non_p0: Deque[float] = collections.deque(maxlen=256)
         self._recent_emits: Deque[Dict[str, Any]] = collections.deque(maxlen=80)
         self._daily_non_p0_emits: int = 0
+        self._daily_reserved_emits: int = 0
         self._daily_first_emits: int = 0
         self._daily_progression_emits: int = 0
         self._daily_risk_emits: int = 0
@@ -1078,6 +1093,7 @@ class SignalConvergenceHub:
             self._emit_timestamps_non_p0.clear()
             self._recent_emits.clear()
             self._daily_non_p0_emits = 0
+            self._daily_reserved_emits = 0
             self._daily_first_emits = 0
             self._daily_progression_emits = 0
             self._daily_risk_emits = 0
@@ -1196,24 +1212,57 @@ class SignalConvergenceHub:
             st.latest_sector = str(cand.sector)
         return st
 
-    def _check_budget(self, now_ts: float, *, is_p0: bool, is_elite_bypass: bool) -> bool:
-        """节拍软预算：60s<=3, 600s<=14, 全天默认 60 条；P0 与顶级高共振精英豁免。"""
+    def _is_reserved_priority_first_emit(
+        self,
+        cand: SignalCandidate,
+        q_score: float,
+        *,
+        sealed_now: bool = False,
+    ) -> bool:
+        """高分首次突破或核心策略高分首报保留独立保底通道，防止被早盘高频普通信号吃光预算。"""
+        if sealed_now or cand.direction != "BUY":
+            return False
+        res_min = _safe_float(self._config.get("reserved_high_score_min", 75.0), 75.0)
+        if q_score >= res_min:
+            return True
+        if cand.source in _CORE_PRIORITY_SOURCES and q_score >= max(58.0, res_min - 7.0):
+            return True
+        return False
+
+    def _check_budget(
+        self,
+        now_ts: float,
+        *,
+        is_p0: bool,
+        is_elite_bypass: bool,
+        is_reserved: bool = False,
+    ) -> Tuple[bool, bool]:
+        """节拍软预算检查，返回 (allowed, used_reserved_lane)。"""
         if is_p0:
-            return True
-        if is_elite_bypass and self._daily_non_p0_emits < (int(self._config["daily_soft_budget"]) + 10):
-            return True
+            return True, False
         # 清理过期滑动窗
         cutoff_600 = now_ts - 600.0
         while self._emit_timestamps_non_p0 and self._emit_timestamps_non_p0[0] < cutoff_600:
             self._emit_timestamps_non_p0.popleft()
-        if self._daily_non_p0_emits >= int(self._config["daily_soft_budget"]):
-            return False
-        if len(self._emit_timestamps_non_p0) >= int(self._config["window_600s_max"]):
-            return False
-        c60 = sum(1 for t in self._emit_timestamps_non_p0 if (now_ts - t) < 60.0)
-        if c60 >= int(self._config["window_60s_max"]):
-            return False
-        return True
+        soft_budget = int(self._config["daily_soft_budget"])
+        normal_ok = True
+        if self._daily_non_p0_emits >= soft_budget:
+            normal_ok = False
+        elif len(self._emit_timestamps_non_p0) >= int(self._config["window_600s_max"]):
+            normal_ok = False
+        else:
+            c60 = sum(1 for t in self._emit_timestamps_non_p0 if (now_ts - t) < 60.0)
+            if c60 >= int(self._config["window_60s_max"]):
+                normal_ok = False
+        if normal_ok:
+            return True, False
+        # 独立保底通道：高分首次突破 / 核心策略首报不受普通预算耗尽锁死
+        res_cap = int(self._config.get("reserved_daily_cap", 100))
+        if is_reserved and res_cap > 0 and self._daily_reserved_emits < res_cap:
+            return True, True
+        if is_elite_bypass and self._daily_non_p0_emits < (soft_budget + 10):
+            return True, False
+        return False, False
 
     def _record_non_p0_emit(self, now_ts: float) -> None:
         self._emit_timestamps_non_p0.append(now_ts)
@@ -1589,7 +1638,8 @@ class SignalConvergenceHub:
                         breakdown=breakdown,
                     )
                 is_elite = (q_score >= 90.0 and (cand.gradient >= 4 or _is_redlist_candidate(cand)))
-                if not self._check_budget(now_ts, is_p0=False, is_elite_bypass=is_elite):
+                b_ok, _ = self._check_budget(now_ts, is_p0=False, is_elite_bypass=is_elite, is_reserved=False)
+                if not b_ok:
                     st.last_decision = "SUPPRESS_BUDGET"
                     st.last_reason = "节拍软预算暂缓"
                     self._bump_suppressed("SUPPRESS_BUDGET")
@@ -1671,7 +1721,14 @@ class SignalConvergenceHub:
                 )
 
             is_elite = (q_score >= 90.0 and (cand.gradient >= 4 or _is_redlist_candidate(cand)))
-            if not self._check_budget(now_ts, is_p0=False, is_elite_bypass=is_elite):
+            is_reserved = self._is_reserved_priority_first_emit(cand, q_score, sealed_now=sealed_now)
+            b_ok, used_reserved = self._check_budget(
+                now_ts,
+                is_p0=False,
+                is_elite_bypass=is_elite,
+                is_reserved=is_reserved,
+            )
+            if not b_ok:
                 st.last_decision = "SUPPRESS_BUDGET"
                 st.last_reason = "节拍软预算暂缓"
                 self._bump_suppressed("SUPPRESS_BUDGET")
@@ -1685,11 +1742,16 @@ class SignalConvergenceHub:
                     breakdown=breakdown,
                 )
 
-            self._stamp_buy_anchor(st, cand, now_ts, "【首报确认】")
-            self._record_non_p0_emit(now_ts)
+            p_tag = "【保底首报】" if used_reserved else "【首报确认】"
+            self._stamp_buy_anchor(st, cand, now_ts, p_tag)
+            if used_reserved:
+                self._daily_reserved_emits += 1
+                self._emit_timestamps_non_p0.append(now_ts)
+            else:
+                self._record_non_p0_emit(now_ts)
             self._daily_first_emits += 1
             st.last_decision = "EMIT_FIRST"
-            st.last_reason = f"质量{q_score:.0f}达标放行"
+            st.last_reason = f"保底通道{q_score:.0f}达标放行" if used_reserved else f"质量{q_score:.0f}达标放行"
             self._record_recent_emit(
                 ts=now_ts,
                 code=cand.code,
@@ -1700,7 +1762,7 @@ class SignalConvergenceHub:
                 quality_score=q_score,
                 day_pct=cand.day_pct,
                 reason=cand.reason,
-                progression_tag="【首报确认】",
+                progression_tag=p_tag,
                 regime_light=reg_light,
             )
             if bool(self._config.get("auto_adapt_enabled", False)):
@@ -1710,7 +1772,7 @@ class SignalConvergenceHub:
                 decision_code="EMIT_FIRST",
                 quality_score=q_score,
                 state=st.state,
-                progression_tag="【首报确认】",
+                progression_tag=p_tag,
                 merged_reason=cand.reason,
                 merged_name=cand.name,
                 priority_hint=2,
@@ -1897,6 +1959,10 @@ class SignalConvergenceHub:
             suppressed_gate = int(self._daily_suppressed.get("HOLD_IN_POOL", 0)) + int(
                 self._daily_suppressed.get("SUPPRESS_REGIME", 0)
             )
+            suppressed_budget = int(self._daily_suppressed.get("SUPPRESS_BUDGET", 0))
+            soft_budget = int(self._config.get("daily_soft_budget", 300))
+            budget_exhausted = (soft_budget > 0 and self._daily_non_p0_emits >= soft_budget)
+            reserved_cap = int(self._config.get("reserved_daily_cap", 100))
             chase_pen = _safe_float(self._config.get("red_chase_penalty", 8.0), 8.0)
 
             suggested: Dict[str, Any] = {}
@@ -1904,7 +1970,21 @@ class SignalConvergenceHub:
             label = "🟢节拍健康"
             reason = f"10分钟播报 {win600} 条 (目标 {target_min}~{target_max})，当前门槛 {active_thr:.1f} 分"
 
-            if win600 < target_min and (suppressed_gate >= 3 or near_threshold_count >= 2):
+            if budget_exhausted:
+                status = "BUDGET_EXHAUSTED"
+                label = f"🔴日预算耗尽 {self._daily_non_p0_emits}/{soft_budget}"
+                reason = (
+                    f"普通日预算已满，已拦截节拍/预算 {suppressed_budget} 次；"
+                    f"高分保底通道已放行 {self._daily_reserved_emits}/{reserved_cap}（请勿盲降门槛）"
+                )
+            elif win600 < target_min and suppressed_budget >= 3:
+                status = "BUDGET_THROTTLED"
+                label = "🟠节拍预算限流"
+                reason = (
+                    f"10分钟仅{win600}条，节拍预算拦截 {suppressed_budget} 次"
+                    f"（日预算 {self._daily_non_p0_emits}/{soft_budget}，非门槛偏严）"
+                )
+            elif win600 < target_min and (suppressed_gate >= 3 or near_threshold_count >= 2):
                 new_thr = round(max(lo_guard, active_thr - 3.0), 1)
                 if new_thr < active_thr:
                     suggested[thr_key] = new_thr
@@ -1948,6 +2028,12 @@ class SignalConvergenceHub:
                 "window_60s_count": win60,
                 "near_threshold_count": near_threshold_count,
                 "suppressed_gate_count": suppressed_gate,
+                "suppressed_budget_count": suppressed_budget,
+                "budget_exhausted": budget_exhausted,
+                "daily_non_p0_emits": self._daily_non_p0_emits,
+                "daily_soft_budget": soft_budget,
+                "reserved_emits": self._daily_reserved_emits,
+                "reserved_daily_cap": reserved_cap,
                 "suggested_updates": suggested,
                 "last_adapt_desc": self._last_adapt_desc,
                 "adapt_count": self._adapt_count,
@@ -2072,7 +2158,8 @@ class SignalConvergenceHub:
         with self._lock:
             now_ts = time.time()
             expire_sec = float(self._config.get("candidate_expire_sec", 1800.0))
-            rows: List[Dict[str, Any]] = []
+            candidates: List[tuple] = []
+            saturated_count = 0
             for st in self._pool.values():
                 if (
                     st.state == "CANDIDATE"
@@ -2081,7 +2168,18 @@ class SignalConvergenceHub:
                     and (now_ts - st.last_seen_ts) > expire_sec
                 ):
                     st.state = "EXPIRED"
-                rows.append({
+                if st.state == "SATURATED":
+                    saturated_count += 1
+                candidates.append((
+                    _STATE_SORT_PRIORITY.get(st.state, 9),
+                    -round(st.latest_quality, 1),
+                    -st.last_seen_ts,
+                    st,
+                ))
+            candidates.sort(key=lambda t: (t[0], t[1], t[2]))
+            top_n = max(1, int(limit))
+            rows: List[Dict[str, Any]] = [
+                {
                     "code": st.code,
                     "name": st.name or st.code,
                     "state": st.state,
@@ -2103,24 +2201,21 @@ class SignalConvergenceHub:
                     "progression_tag": st.last_progression_tag,
                     "last_seen_ts": st.last_seen_ts,
                     "breakdown": dict(st.quality_breakdown),
-                })
-            rows.sort(
-                key=lambda r: (
-                    _STATE_SORT_PRIORITY.get(r["state"], 9),
-                    -float(r["quality_score"]),
-                    -float(r["last_seen_ts"]),
-                )
-            )
+                }
+                for _, _, _, st in candidates[:top_n]
+            ]
             soft_budget = int(self._config["daily_soft_budget"])
             win60, win600 = self._window_emit_counts_locked(now_ts)
             reg_light = str((reg or {}).get("regime_light") or "YELLOW_SELECTIVE").upper()
             active_thr = _threshold_for_regime(reg, self._config)
-            total_emits = self._daily_non_p0_emits + self._daily_risk_emits + self._macro_ebb_daily_count
+            total_emits = self._daily_non_p0_emits + self._daily_reserved_emits + self._daily_risk_emits + self._macro_ebb_daily_count
             summary = {
                 "day": self._day or _day_str(now_ts),
                 "pool_size": len(self._pool),
                 "daily_soft_budget": soft_budget,
                 "daily_non_p0_emits": self._daily_non_p0_emits,
+                "reserved_emits": self._daily_reserved_emits,
+                "reserved_daily_cap": int(self._config.get("reserved_daily_cap", 100)),
                 "budget_remaining": max(0, soft_budget - self._daily_non_p0_emits),
                 "first_emits": self._daily_first_emits,
                 "progression_emits": self._daily_progression_emits,
@@ -2135,7 +2230,7 @@ class SignalConvergenceHub:
                 "active_threshold": round(active_thr, 1),
                 "config_version": self._config_version,
                 "config_path": str(self._effective_config_path()),
-                "saturated_count": sum(1 for st in self._pool.values() if st.state == "SATURATED"),
+                "saturated_count": saturated_count,
                 "suppressed_total": int(sum(self._daily_suppressed.values())),
                 "suppressed_by_code": dict(self._daily_suppressed),
             }
@@ -2145,7 +2240,7 @@ class SignalConvergenceHub:
                 "config": dict(self._config),
                 "adaptive": adaptive,
                 "recent_emits": list(reversed(self._recent_emits))[:50],
-                "rows": rows[:max(1, int(limit))],
+                "rows": rows,
             }
 
     def export_daily_convergence_report(

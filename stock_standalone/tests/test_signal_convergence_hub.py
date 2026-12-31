@@ -1306,4 +1306,144 @@ def test_command_center_tab_c_live_tuning_emits_stream_and_adapt(tmp_path):
         dlg.close()
 
 
+def test_reserved_priority_lane_and_budget_exhausted_diagnostics():
+    """日预算耗尽时：普通信号拦为 SUPPRESS_BUDGET，高分首报与核心策略走独立保底通道，自适应诊断报 🔴日预算耗尽。"""
+    hub = SignalConvergenceHub(
+        config_override={
+            "daily_soft_budget": 10,
+            "reserved_high_score_min": 75.0,
+            "reserved_daily_cap": 2,
+            "window_60s_max": 20,
+            "window_600s_max": 50,
+            "threshold_yellow": 52.0,
+            "adapt_target_per_10m_min": 2,
+        }
+    )
+    reg = {"regime_light": "YELLOW_SELECTIVE"}
+    base_ts = _ts_today(14, 15, 0)
+
+    # 人工置满普通日预算 (10/10)，且过去10分钟窗口为空，模拟“上午吃光预算、午后静默”
+    hub._day = time.strftime("%Y-%m-%d", time.localtime(base_ts))
+    hub._daily_non_p0_emits = 10
+
+    # 1. 普通非核心、质量分 < 75 的信号 → 必须被普通日预算拦截
+    c_normal = SignalCandidate(
+        code="000100",
+        name="TCL科技",
+        source="ATS",
+        direction="BUY",
+        signal_kind="INTRADAY_STRONG_BREAKOUT",
+        reason="突破均线观察",
+        raw_score=78.0,
+        price=5.0,
+        day_pct=2.1,
+        vwap=4.95,
+        vwap_bias_pct=1.0,
+        vol_ratio=1.3,
+        ts=base_ts,
+    )
+    d_normal = hub.evaluate_and_admit(c_normal, regime_snap=reg, scorecard_map={})
+    assert d_normal.admit is False
+    assert d_normal.decision_code == "SUPPRESS_BUDGET"
+    assert d_normal.quality_score < 75.0
+
+    # 2. 自适应诊断必须报 BUDGET_EXHAUSTED，绝不误报“节拍健康”或建议降门槛
+    diag = hub.evaluate_adaptive_status(now_ts=base_ts + 1.0, regime_snap=reg)
+    assert diag["status"] == "BUDGET_EXHAUSTED"
+    assert "日预算耗尽 10/10" in diag["label"]
+    assert diag["budget_exhausted"] is True
+    assert diag["suppressed_budget_count"] >= 1
+    assert diag["suggested_updates"] == {}
+
+    # 3. 高分首次突破 (quality >= 75) → 走独立保底通道放行
+    c_high = SignalCandidate(
+        code="300750",
+        name="宁德时代",
+        source="ATS",
+        direction="BUY",
+        signal_kind="OPEN_LOW_VWAP_CONFIRMED",
+        reason="开盘即最低站稳均线(1.2%) 量比2.3 多维:潮汐+热榜+突破",
+        raw_score=94.0,
+        price=260.0,
+        day_pct=4.5,
+        vwap=257.0,
+        vwap_bias_pct=1.2,
+        vol_ratio=2.3,
+        is_open_low=True,
+        gradient=3,
+        resonance_sources=("潮汐捕手", "梯度热榜"),
+        ts=base_ts + 2.0,
+    )
+    d_high = hub.evaluate_and_admit(c_high, regime_snap=reg, scorecard_map={})
+    assert d_high.admit is True
+    assert d_high.decision_code == "EMIT_FIRST"
+    assert d_high.progression_tag == "【保底首报】"
+    assert d_high.quality_score >= 75.0
+
+    # 4. 核心策略（龙头突击）高分首次突破 → 同样走保底通道放行（第 2/2 条）
+    c_core = SignalCandidate(
+        code="600519",
+        name="贵州茅台",
+        source="龙头突击",
+        direction="BUY",
+        signal_kind="LEADER_ATTACK",
+        reason="核心主升放量突破站稳均线(1.0%) 量比2.0",
+        raw_score=90.0,
+        price=1520.0,
+        day_pct=3.8,
+        vwap=1505.0,
+        vwap_bias_pct=1.0,
+        vol_ratio=2.0,
+        gradient=2,
+        ts=base_ts + 3.0,
+    )
+    d_core = hub.evaluate_and_admit(c_core, regime_snap=reg, scorecard_map={})
+    assert d_core.admit is True
+    assert d_core.decision_code == "EMIT_FIRST"
+    assert d_core.progression_tag == "【保底首报】"
+
+    # 5. 保底通道达到 reserved_daily_cap=2 后，第 3 条高分首报被拦为 SUPPRESS_BUDGET
+    c_third = SignalCandidate(
+        code="000858",
+        name="五粮液",
+        source="龙头突击",
+        direction="BUY",
+        signal_kind="LEADER_ATTACK",
+        reason="核心主升放量突破站稳均线(1.1%) 量比2.4",
+        raw_score=90.0,
+        price=140.0,
+        day_pct=4.1,
+        vwap=138.5,
+        vwap_bias_pct=1.1,
+        vol_ratio=2.4,
+        is_open_low=False,
+        gradient=2,
+        ts=base_ts + 4.0,
+    )
+    d_third = hub.evaluate_and_admit(c_third, regime_snap=reg, scorecard_map={})
+    assert d_third.admit is False
+    assert d_third.decision_code == "SUPPRESS_BUDGET"
+
+    snap = hub.get_pool_snapshot(limit=20)
+    assert snap["summary"]["reserved_emits"] == 2
+    assert snap["summary"]["reserved_daily_cap"] == 2
+    assert snap["summary"]["total_emits"] == 12
+
+    # 6. 预算未满但被滑动窗限流 (SUPPRESS_BUDGET >= 3 且 10m<target_min) → 报 BUDGET_THROTTLED
+    hub2 = SignalConvergenceHub(
+        config_override={
+            "daily_soft_budget": 100,
+            "adapt_target_per_10m_min": 2,
+        }
+    )
+    hub2._day = time.strftime("%Y-%m-%d", time.localtime(base_ts))
+    hub2._daily_non_p0_emits = 20
+    hub2._daily_suppressed["SUPPRESS_BUDGET"] = 5
+    diag2 = hub2.evaluate_adaptive_status(now_ts=base_ts, regime_snap=reg)
+    assert diag2["status"] == "BUDGET_THROTTLED"
+    assert "节拍预算限流" in diag2["label"]
+    assert diag2["suggested_updates"] == {}
+
+
+
 

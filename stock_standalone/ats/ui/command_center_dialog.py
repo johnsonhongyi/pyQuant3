@@ -583,6 +583,13 @@ class CommandCenterDialog(QWidget):
         self._conv_fast_timer = QTimer(self)
         self._conv_fast_timer.setInterval(2000)
         self._conv_fast_timer.timeout.connect(self._refresh_convergence_fast)
+        self._conv_preview_timer = QTimer(self)
+        self._conv_preview_timer.setSingleShot(True)
+        self._conv_preview_timer.setInterval(250)
+        self._conv_preview_timer.timeout.connect(self._update_conv_preview_status)
+        self._conv_emits_sig = None
+        self._conv_pool_sig = None
+        self._conv_last_thr_cfg = None
         if auto_start_timer:
             self._timer.start()
             QTimer.singleShot(50, self.refresh_async)
@@ -887,6 +894,7 @@ class CommandCenterDialog(QWidget):
         cfg_vbox.addLayout(cfg_r2)
 
         for spn in self._conv_param_spinboxes():
+            spn.setKeyboardTracking(False)
             spn.valueChanged.connect(self._on_conv_param_edited)
 
         self.btn_conv_cfg_toggle.toggled.connect(self.conv_cfg_panel.setVisible)
@@ -1535,6 +1543,26 @@ class CommandCenterDialog(QWidget):
         if self._conv_cfg_syncing:
             return
         self._conv_cfg_dirty = True
+        self.lbl_conv_cfg_status.setStyleSheet("color: #fbbf24; font-size: 8pt; padding-left: 4px;")
+        self.lbl_conv_cfg_status.setText("* 未应用")
+        cfg = self._collect_conv_cfg_from_widgets()
+        thr_key = (
+            cfg.get("threshold_green"),
+            cfg.get("threshold_yellow"),
+            cfg.get("threshold_red"),
+            cfg.get("red_chase_penalty"),
+            cfg.get("red_defensive_penalty"),
+            cfg.get("st_non_holding_penalty"),
+        )
+        if thr_key == self._conv_last_thr_cfg:
+            return
+        self._conv_last_thr_cfg = thr_key
+        if hasattr(self, "_conv_preview_timer"):
+            self._conv_preview_timer.start(250)
+
+    def _update_conv_preview_status(self) -> None:
+        if not self._conv_cfg_dirty or self._closed:
+            return
         hub = self._get_convergence_hub()
         preview_txt = ""
         if hub is not None and hasattr(hub, "preview_pool_impact"):
@@ -1714,6 +1742,8 @@ class CommandCenterDialog(QWidget):
         total_emits = int(summary.get("total_emits", non_p0 + risk_e + macro_e))
         sup_total = int(summary.get("suppressed_total", 0))
         soft_b = int(summary.get("daily_soft_budget", 300))
+        res_e = int(summary.get("reserved_emits", 0))
+        res_cap = int(summary.get("reserved_daily_cap", 100))
         w60 = int(summary.get("window_60s_count", 0))
         w60m = int(summary.get("window_60s_max", cfg.get("window_60s_max", 12)))
         w600 = int(summary.get("window_600s_count", 0))
@@ -1727,7 +1757,7 @@ class CommandCenterDialog(QWidget):
         if hasattr(self, "lbl_conv_summary"):
             self.lbl_conv_summary.setText(
                 f"今日播报 共{total_emits}条 (首报{first_e}·递进{prog_e}·风控{risk_e}·退潮{macro_e}) | "
-                f"节拍 60s:{w60}/{w60m} · 10分:{w600}/{w600m} · 日预算:{non_p0}/{soft_b}"
+                f"节拍 60s:{w60}/{w60m} · 10分:{w600}/{w600m} · 日预算:{non_p0}/{soft_b} · 保底:{res_e}/{res_cap}"
                 f"{thr_txt} | 入池:{summary.get('pool_size', 0)} · 拦截:{sup_total}{sup_suffix}"
             )
             self.lbl_conv_summary.setToolTip("拦截明细统计\n" + (full_sup or "暂无拦截记录"))
@@ -1753,7 +1783,14 @@ class CommandCenterDialog(QWidget):
             has_sug = bool(adaptive.get("suggested_updates"))
             self.btn_conv_accept_adapt.setEnabled(has_sug)
             ad_status = str(adaptive.get("status") or "BALANCED")
-            ad_col = "#7dd3fc" if ad_status == "TOO_QUIET" else ("#fbbf24" if ad_status == "TOO_NOISY" else "#86efac")
+            if ad_status == "BUDGET_EXHAUSTED":
+                ad_col = "#f87171"
+            elif ad_status in ("BUDGET_THROTTLED", "TOO_NOISY"):
+                ad_col = "#fbbf24"
+            elif ad_status == "TOO_QUIET":
+                ad_col = "#7dd3fc"
+            else:
+                ad_col = "#86efac"
             self.lbl_conv_adapt.setStyleSheet(f"color: {ad_col}; font-size: 8.5pt; padding: 1px 4px;")
 
         if hasattr(self, "tbl_conv_emits"):
@@ -1772,73 +1809,102 @@ class CommandCenterDialog(QWidget):
                 self.lbl_conv_latest_emit.setText("📢 最新播报: 暂无放行记录")
                 self.lbl_conv_latest_emit.setToolTip("")
 
-            e_saved = self._capture_table_state(self.tbl_conv_emits, 2)
-            self.tbl_conv_emits.setSortingEnabled(False)
-            self.tbl_conv_emits.setRowCount(len(recent_emits))
-            for i, e in enumerate(recent_emits):
-                k_lbl = str(e.get("kind_label") or "")
-                k_col = (
-                    _C_RED if k_lbl in ("风控", "退潮", "群退", "批退")
-                    else (_C_GREEN if k_lbl in ("首报", "递进") else _C_YELLOW)
+            emits_sig = tuple(
+                (
+                    e.get("time_str", ""),
+                    e.get("kind_label", ""),
+                    e.get("code", ""),
+                    e.get("quality_score", 0.0),
+                    e.get("reason", ""),
                 )
-                c_raw = str(e.get("code") or "").strip()
-                c_key = c_raw.zfill(6) if c_raw.isdigit() else (c_raw or None)
-                q_v = float(e.get("quality_score") or 0.0)
-                r_txt = str(e.get("reason") or "")
-                self.tbl_conv_emits.setItem(i, 0, _txt_item(str(e.get("time_str") or ""), _C_GRAY))
-                self.tbl_conv_emits.setItem(i, 1, _txt_item(k_lbl, k_col))
-                self.tbl_conv_emits.setItem(i, 2, _txt_item(c_raw, _C_CYAN, sort_key=c_key))
-                self.tbl_conv_emits.setItem(i, 3, _txt_item(str(e.get("name") or ""), _C_WHITE))
-                self.tbl_conv_emits.setItem(i, 4, _num_item(q_v, "{:.0f}", _C_GREEN if q_v >= 80 else _C_YELLOW))
-                ri = _txt_item(r_txt, _C_WHITE)
-                self.tbl_conv_emits.setItem(i, 5, ri)
-                emit_tip = (
-                    f"[{e.get('time_str','')}] {k_lbl} · {e.get('name','')}({c_raw}) {q_v:.0f}分\n"
-                    f"说明：{r_txt}"
-                )
-                _set_row_tooltip(self.tbl_conv_emits, i, emit_tip)
-            self._restore_table_state(self.tbl_conv_emits, 2, e_saved)
+                for e in recent_emits
+            )
+            if emits_sig != self._conv_emits_sig:
+                self._conv_emits_sig = emits_sig
+                e_saved = self._capture_table_state(self.tbl_conv_emits, 2)
+                self.tbl_conv_emits.setSortingEnabled(False)
+                self.tbl_conv_emits.setRowCount(len(recent_emits))
+                for i, e in enumerate(recent_emits):
+                    k_lbl = str(e.get("kind_label") or "")
+                    k_col = (
+                        _C_RED if k_lbl in ("风控", "退潮", "群退", "批退")
+                        else (_C_GREEN if k_lbl in ("首报", "递进") else _C_YELLOW)
+                    )
+                    c_raw = str(e.get("code") or "").strip()
+                    c_key = c_raw.zfill(6) if c_raw.isdigit() else (c_raw or None)
+                    q_v = float(e.get("quality_score") or 0.0)
+                    r_txt = str(e.get("reason") or "")
+                    self.tbl_conv_emits.setItem(i, 0, _txt_item(str(e.get("time_str") or ""), _C_GRAY))
+                    self.tbl_conv_emits.setItem(i, 1, _txt_item(k_lbl, k_col))
+                    self.tbl_conv_emits.setItem(i, 2, _txt_item(c_raw, _C_CYAN, sort_key=c_key))
+                    self.tbl_conv_emits.setItem(i, 3, _txt_item(str(e.get("name") or ""), _C_WHITE))
+                    self.tbl_conv_emits.setItem(i, 4, _num_item(q_v, "{:.0f}", _C_GREEN if q_v >= 80 else _C_YELLOW))
+                    ri = _txt_item(r_txt, _C_WHITE)
+                    self.tbl_conv_emits.setItem(i, 5, ri)
+                    emit_tip = (
+                        f"[{e.get('time_str','')}] {k_lbl} · {e.get('name','')}({c_raw}) {q_v:.0f}分\n"
+                        f"说明：{r_txt}"
+                    )
+                    _set_row_tooltip(self.tbl_conv_emits, i, emit_tip)
+                self._restore_table_state(self.tbl_conv_emits, 2, e_saved)
 
-        saved = self._capture_table_state(self.tbl_convergence, 0)
-        self.tbl_convergence.setSortingEnabled(False)
-        self.tbl_convergence.setRowCount(len(rows))
-        for i, r in enumerate(rows):
-            code_raw = str(r.get("code") or "").strip()
-            code_key = code_raw.zfill(6) if code_raw.isdigit() else (code_raw or None)
-            st_key = str(r.get("state") or "")
-            st_lbl = str(r.get("state_label") or st_key)
-            st_col = (
-                _C_RED if st_key == "RISK_ACTIVE"
-                else (_C_GREEN if st_key in ("QUALIFIED", "PROGRESSED")
-                      else (_C_YELLOW if st_key == "CANDIDATE" else _C_GRAY))
+        pool_sig = tuple(
+            (
+                r.get("code", ""),
+                r.get("state", ""),
+                r.get("quality_score", 0.0),
+                r.get("day_pct", 0.0),
+                r.get("vwap_bias_pct", 0.0),
+                r.get("vol_ratio", 0.0),
+                r.get("buy_broadcasts", 0),
+                r.get("risk_broadcasts", 0),
+                r.get("last_reason", ""),
+                r.get("sources", ""),
             )
-            q_val = float(r.get("quality_score") or 0.0)
-            q_col = _C_GREEN if q_val >= 80.0 else (_C_YELLOW if q_val >= 65.0 else _C_GRAY)
-            dp = float(r.get("day_pct") or 0.0)
-            vb = float(r.get("vwap_bias_pct") or 0.0)
-            vr = float(r.get("vol_ratio") or 0.0)
-            bc_txt = f"{int(r.get('buy_broadcasts') or 0)}/{int(r.get('risk_broadcasts') or 0)}"
-            bc_key = (int(r.get("buy_broadcasts") or 0), int(r.get("risk_broadcasts") or 0))
-            reason_txt = str(r.get("last_reason") or r.get("progression_tag") or "")
-            self.tbl_convergence.setItem(i, 0, _txt_item(code_raw, _C_CYAN, sort_key=code_key))
-            self.tbl_convergence.setItem(i, 1, _txt_item(r.get("name", ""), _C_WHITE))
-            self.tbl_convergence.setItem(i, 2, _txt_item(st_lbl, st_col))
-            self.tbl_convergence.setItem(i, 3, _num_item(q_val, "{:.1f}", q_col))
-            self.tbl_convergence.setItem(i, 4, _txt_item(r.get("sources", ""), _C_CYAN))
-            self.tbl_convergence.setItem(i, 5, _num_item(dp, "{:+.2f}%", _C_RED if dp > 0 else (_C_GREEN if dp < 0 else _C_GRAY)))
-            self.tbl_convergence.setItem(i, 6, _num_item(vb, "{:+.2f}%", _C_WHITE if vb >= 0 else _C_GRAY))
-            self.tbl_convergence.setItem(i, 7, _num_item(vr, "{:.2f}x", _C_YELLOW if vr >= 1.8 else _C_GRAY))
-            self.tbl_convergence.setItem(i, 8, _txt_item(bc_txt, _C_WHITE, sort_key=bc_key))
-            r_it = _txt_item(reason_txt, _C_WHITE)
-            self.tbl_convergence.setItem(i, 9, r_it)
-            conv_tip = (
-                f"{code_raw} {r.get('name', '')} | {st_lbl} · 质量分 {q_val:.1f}\n"
-                f"涨幅:{dp:+.2f}% | 均线偏离:{vb:+.2f}% | 量比:{vr:.2f}x | 播报:{bc_txt}\n"
-                f"共振源：{r.get('sources', '') or '-'}\n"
-                f"说明：{reason_txt}"
-            )
-            _set_row_tooltip(self.tbl_convergence, i, conv_tip)
-        self._finish_table_render(self.tbl_convergence, "convergence", 0, saved)
+            for r in rows
+        )
+        if pool_sig != self._conv_pool_sig:
+            self._conv_pool_sig = pool_sig
+            saved = self._capture_table_state(self.tbl_convergence, 0)
+            self.tbl_convergence.setSortingEnabled(False)
+            self.tbl_convergence.setRowCount(len(rows))
+            for i, r in enumerate(rows):
+                code_raw = str(r.get("code") or "").strip()
+                code_key = code_raw.zfill(6) if code_raw.isdigit() else (code_raw or None)
+                st_key = str(r.get("state") or "")
+                st_lbl = str(r.get("state_label") or st_key)
+                st_col = (
+                    _C_RED if st_key == "RISK_ACTIVE"
+                    else (_C_GREEN if st_key in ("QUALIFIED", "PROGRESSED")
+                          else (_C_YELLOW if st_key == "CANDIDATE" else _C_GRAY))
+                )
+                q_val = float(r.get("quality_score") or 0.0)
+                q_col = _C_GREEN if q_val >= 80.0 else (_C_YELLOW if q_val >= 65.0 else _C_GRAY)
+                dp = float(r.get("day_pct") or 0.0)
+                vb = float(r.get("vwap_bias_pct") or 0.0)
+                vr = float(r.get("vol_ratio") or 0.0)
+                bc_txt = f"{int(r.get('buy_broadcasts') or 0)}/{int(r.get('risk_broadcasts') or 0)}"
+                bc_key = (int(r.get("buy_broadcasts") or 0), int(r.get("risk_broadcasts") or 0))
+                reason_txt = str(r.get("last_reason") or r.get("progression_tag") or "")
+                self.tbl_convergence.setItem(i, 0, _txt_item(code_raw, _C_CYAN, sort_key=code_key))
+                self.tbl_convergence.setItem(i, 1, _txt_item(r.get("name", ""), _C_WHITE))
+                self.tbl_convergence.setItem(i, 2, _txt_item(st_lbl, st_col))
+                self.tbl_convergence.setItem(i, 3, _num_item(q_val, "{:.1f}", q_col))
+                self.tbl_convergence.setItem(i, 4, _txt_item(r.get("sources", ""), _C_CYAN))
+                self.tbl_convergence.setItem(i, 5, _num_item(dp, "{:+.2f}%", _C_RED if dp > 0 else (_C_GREEN if dp < 0 else _C_GRAY)))
+                self.tbl_convergence.setItem(i, 6, _num_item(vb, "{:+.2f}%", _C_WHITE if vb >= 0 else _C_GRAY))
+                self.tbl_convergence.setItem(i, 7, _num_item(vr, "{:.2f}x", _C_YELLOW if vr >= 1.8 else _C_GRAY))
+                self.tbl_convergence.setItem(i, 8, _txt_item(bc_txt, _C_WHITE, sort_key=bc_key))
+                r_it = _txt_item(reason_txt, _C_WHITE)
+                self.tbl_convergence.setItem(i, 9, r_it)
+                conv_tip = (
+                    f"{code_raw} {r.get('name', '')} | {st_lbl} · 质量分 {q_val:.1f}\n"
+                    f"涨幅:{dp:+.2f}% | 均线偏离:{vb:+.2f}% | 量比:{vr:.2f}x | 播报:{bc_txt}\n"
+                    f"共振源：{r.get('sources', '') or '-'}\n"
+                    f"说明：{reason_txt}"
+                )
+                _set_row_tooltip(self.tbl_convergence, i, conv_tip)
+            self._finish_table_render(self.tbl_convergence, "convergence", 0, saved)
 
     # ── 交互动作：TDX 剪贴板粘贴 / 文件导入 / 手动登记 ──
     def _on_paste_tdx_clipboard(self) -> None:
