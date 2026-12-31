@@ -1767,6 +1767,21 @@ class DisplayEcoController:
             ok, msg = False, str(exc)
         if ok:
             self._log(f"🧹 [{prefix_label}] ResetDGPU 进入 D3 后已延迟 5s 静默刷新 dwm.exe，消除合成空转")
+            if bool(cfg.get("display_eco_restart_explorer", False)):
+                if self._wait_interruptible(1.5):
+                    self._log(f"⚡ [{prefix_label}] 检测到唤醒恢复，取消 DWM 刷新后温和重启 explorer.exe")
+                else:
+                    try:
+                        rel_exp = self._release_shell(["explorer.exe(0)"], allow_restart_explorer=True)
+                        if rel_exp.get("explorer_restarted"):
+                            self._synthetic_input_until_mono = max(
+                                self._synthetic_input_until_mono, self._monotonic() + 6.0
+                            )
+                            self._log(f"🧹 [{prefix_label}] DWM 刷新后已温和重启 explorer.exe，重建 XAML/WinUI3 输入通道")
+                        else:
+                            self._log(f"⚠️ [{prefix_label}] DWM 刷新后温和重启 explorer.exe 未成功")
+                    except Exception as exc_exp:
+                        self._log(f"⚠️ [{prefix_label}] DWM 刷新后温和重启 explorer.exe 异常: {exc_exp}")
             return True
         self._log(f"⚠️ [{prefix_label}] 复位后静默刷新 dwm.exe 失败: {msg}")
         return False

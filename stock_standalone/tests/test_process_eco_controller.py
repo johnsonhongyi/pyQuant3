@@ -98,6 +98,96 @@ def test_process_eco_skips_recycled_pid_on_restore():
         assert restored == [3001]
 
 
+def test_process_eco_protects_shell_xaml_webview2_and_ime():
+    """Shell / WinUI3 / WebView2 / 输入法绝不进入 EcoQoS，普通交易与浏览器应用仍正常节能。"""
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "process_eco_state.json"
+        applied = []
+        procs = [
+            {"pid": 4001, "name": "msedgewebview2.exe", "exe": r"C:\Program Files (x86)\Microsoft\EdgeWebView\msedgewebview2.exe", "create_time": 10.0},
+            {"pid": 4002, "name": "SGTool.exe", "exe": r"C:\Program Files (x86)\SogouInput\SGTool.exe", "create_time": 11.0},
+            {"pid": 4003, "name": "SogouImeBroker.exe", "exe": r"C:\Program Files (x86)\SogouInput\SogouImeBroker.exe", "create_time": 12.0},
+            {"pid": 4004, "name": "WindowsTerminal.exe", "exe": r"C:\Program Files\WindowsApps\WT\WindowsTerminal.exe", "create_time": 13.0},
+            {"pid": 4005, "name": "RuntimeBroker.exe", "exe": r"C:\Other\RuntimeBroker.exe", "create_time": 14.0},
+            {"pid": 4006, "name": "SystemSettings.exe", "exe": r"C:\Other\SystemSettings.exe", "create_time": 15.0},
+            {"pid": 4007, "name": "ApplicationFrameHost.exe", "exe": r"C:\Other\ApplicationFrameHost.exe", "create_time": 16.0},
+            {"pid": 4008, "name": "sihost.exe", "exe": r"C:\Other\sihost.exe", "create_time": 17.0},
+            {"pid": 4009, "name": "ChsIME.exe", "exe": r"C:\Other\ChsIME.exe", "create_time": 18.0},
+            {"pid": 4010, "name": "keymanager.exe", "exe": r"C:\Program Files (x86)\ATNSOFT\keymanager.exe", "create_time": 19.0},
+            {"pid": 4011, "name": "CLaunch.exe", "exe": r"C:\JohnsonProgram\CLaunch\CLaunch.exe", "create_time": 20.0},
+            # 仍应正常切入 EcoQoS 的进程
+            {"pid": 4101, "name": "TdxW.exe", "exe": r"D:\Tdx\TdxW.exe", "create_time": 30.0},
+            {"pid": 4102, "name": "hexin.exe", "exe": r"D:\THS\hexin.exe", "create_time": 31.0},
+        ]
+        ctrl = pec.ProcessEcoController(
+            state_path=sp,
+            iter_procs_fn=lambda: list(procs),
+            apply_eco_fn=lambda pid: applied.append(pid) or pec.NORMAL_PRIORITY_CLASS,
+            restore_eco_fn=lambda pid, prio: True,
+            get_proc_create_time_fn=lambda pid: 30.0,
+            self_pids=set(),
+        )
+        res = ctrl.enter_eco_mode()
+        assert res["total"] == 2
+        assert applied == [4101, 4102]
+
+
+def test_process_eco_restore_retains_failed_entries_for_retry():
+    """恢复失败的 PID 不得被静默清空，必须保留在内存与状态文件中待下次重试。"""
+    with tempfile.TemporaryDirectory() as td:
+        sp = Path(td) / "process_eco_state.json"
+        allow_fail = {"flag": True}
+        logs = []
+        procs = [
+            {"pid": 5001, "name": "TdxW.exe", "exe": r"D:\Tdx\TdxW.exe", "create_time": 100.0},
+            {"pid": 5002, "name": "hexin.exe", "exe": r"D:\THS\hexin.exe", "create_time": 101.0},
+        ]
+        ct_map = {5001: 100.0, 5002: 101.0}
+
+        def _restore(pid, prio):
+            if pid == 5002 and allow_fail["flag"]:
+                return False
+            return True
+
+        ctrl = pec.ProcessEcoController(
+            state_path=sp,
+            iter_procs_fn=lambda: list(procs),
+            apply_eco_fn=lambda pid: pec.NORMAL_PRIORITY_CLASS,
+            restore_eco_fn=_restore,
+            get_proc_create_time_fn=lambda pid: ct_map.get(pid),
+            self_pids=set(),
+            on_log=logs.append,
+        )
+        ctrl.enter_eco_mode()
+        s1 = ctrl.restore_all(reason="wake")
+        assert s1["restored"] == 1
+        assert s1["failed"] == 1
+        assert ctrl.is_active() is False
+        assert ctrl.tracked_count() == 1
+        saved = pec.ProcessEcoStateStore.load(path=sp)
+        assert [e["pid"] for e in saved["tracked"]] == [5002]
+        assert any("失败保留待重试 1 个" in l for l in logs)
+
+        allow_fail["flag"] = False
+        s2 = ctrl.restore_all(reason="retry")
+        assert s2["restored"] == 1
+        assert s2["failed"] == 0
+        assert ctrl.tracked_count() == 0
+        assert pec.ProcessEcoStateStore.load(path=sp)["tracked"] == []
+
+        # 持续失败达 3 次上限后自动放弃，杜绝轮询死循环刷日志
+        allow_fail["flag"] = True
+        ctrl.enter_eco_mode()
+        r1 = ctrl.restore_all(reason="wake")
+        r2 = ctrl.restore_all(reason="wake")
+        r3 = ctrl.restore_all(reason="wake")
+        assert r1["failed"] == 1 and r1["dropped"] == 0
+        assert r2["failed"] == 1 and r2["dropped"] == 0
+        assert r3["failed"] == 0 and r3["dropped"] == 1
+        assert ctrl.tracked_count() == 0
+        assert pec.ProcessEcoStateStore.load(path=sp)["tracked"] == []
+
+
 def test_process_eco_crash_recovery_from_persisted_state():
     with tempfile.TemporaryDirectory() as td:
         sp = Path(td) / "process_eco_state.json"

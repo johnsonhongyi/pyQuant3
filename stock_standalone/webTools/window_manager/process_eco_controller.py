@@ -63,6 +63,30 @@ PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset({
     "searchhost.exe",
     "startmenuexperiencehost.exe",
     "shellexperiencehost.exe",
+    "shellhost.exe",
+    "sihost.exe",
+    "runtimebroker.exe",
+    "applicationframehost.exe",
+    "systemsettings.exe",
+    "lockapp.exe",
+    "widgetservice.exe",
+    "widgets.exe",
+    "windowsterminal.exe",
+    "wt.exe",
+    # WebView2（支撑 Windows 搜索、开始菜单、小组件及部分 WinUI 界面）
+    "msedgewebview2.exe",
+    # 输入法与热键工具（防 EcoQoS 导致打字/指针消息卡顿）
+    "sgtool.exe",
+    "sogouimebroker.exe",
+    "sogoucloud.exe",
+    "sgsmartassistant.exe",
+    "chsime.exe",
+    "tabtip.exe",
+    "keymanager.exe",
+    "claunch.exe",
+    "autohotkeyu64.exe",
+    "autohotkey.exe",
+    "ditto.exe",
     "msmpeng.exe",
     "securityhealthservice.exe",
     "rustdesk.exe",
@@ -329,13 +353,21 @@ def _default_restore_eco(pid: int, orig_priority: int) -> bool:
         h = k32.OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not h:
             return False
+        # 必须先以 ControlMask=_ECO_MASK, StateMask=0 显式关闭 EcoQoS 与忽略时钟锁，
+        # 再以 (0, 0) 交回操作系统默认自动 QoS 策略，否则 Win11 上 EcoQoS 可能残留不解除。
+        st_disable = _PROCESS_POWER_THROTTLING_STATE(
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION, _ECO_MASK, 0
+        )
+        ok_disable = bool(
+            k32.SetProcessInformation(h, ProcessPowerThrottling, ctypes.byref(st_disable), ctypes.sizeof(st_disable))
+        )
         st_reset = _PROCESS_POWER_THROTTLING_STATE(PROCESS_POWER_THROTTLING_CURRENT_VERSION, 0, 0)
-        ok_qos = bool(
+        ok_reset = bool(
             k32.SetProcessInformation(h, ProcessPowerThrottling, ctypes.byref(st_reset), ctypes.sizeof(st_reset))
         )
         target_prio = int(orig_priority or NORMAL_PRIORITY_CLASS)
         ok_prio = bool(k32.SetPriorityClass(h, target_prio))
-        return bool(ok_qos or ok_prio)
+        return bool(ok_disable or ok_reset or ok_prio)
     except Exception:
         return False
     finally:
@@ -583,10 +615,15 @@ class ProcessEcoController:
             self._log(f"🌿 [进程Eco] 已增量将 {len(newly_added)} 个新启动程序切入 EcoQoS 效率模式{sample}")
         return {"active": True, "added": len(newly_added), "total": total}
 
-    def _restore_entries(self, entries: List[Dict[str, Any]]) -> Dict[str, int]:
+    _MAX_RESTORE_ATTEMPTS = 3
+
+    def _restore_entries(self, entries: List[Dict[str, Any]]) -> Dict[str, Any]:
         restored = 0
         skipped_recycled = 0
         gone = 0
+        failed = 0
+        dropped = 0
+        failed_entries: List[Dict[str, Any]] = []
         for entry in entries:
             try:
                 pid = int(entry.get("pid") or 0)
@@ -603,9 +640,41 @@ class ProcessEcoController:
                 orig_prio = int(entry.get("orig_priority") or NORMAL_PRIORITY_CLASS)
                 if self._restore_eco(pid, orig_prio):
                     restored += 1
+                else:
+                    attempts = int(entry.get("restore_attempts") or 0) + 1
+                    if attempts >= self._MAX_RESTORE_ATTEMPTS:
+                        dropped += 1
+                        logger.warning(
+                            "[ProcessEco] 恢复进程失败已达上限(%d次)，放弃重试: pid=%s name=%s",
+                            attempts, pid, entry.get("name", ""),
+                        )
+                    else:
+                        failed += 1
+                        nxt = dict(entry)
+                        nxt["restore_attempts"] = attempts
+                        failed_entries.append(nxt)
             except Exception:
+                attempts = int(entry.get("restore_attempts") or 0) + 1
+                if attempts >= self._MAX_RESTORE_ATTEMPTS:
+                    dropped += 1
+                    logger.warning(
+                        "[ProcessEco] 恢复进程异常已达上限(%d次)，放弃重试: pid=%s name=%s",
+                        attempts, entry.get("pid"), entry.get("name", ""),
+                    )
+                else:
+                    failed += 1
+                    nxt = dict(entry)
+                    nxt["restore_attempts"] = attempts
+                    failed_entries.append(nxt)
                 continue
-        return {"restored": restored, "skipped_recycled": skipped_recycled, "gone": gone}
+        return {
+            "restored": restored,
+            "skipped_recycled": skipped_recycled,
+            "gone": gone,
+            "failed": failed,
+            "dropped": dropped,
+            "failed_entries": failed_entries,
+        }
 
     def restore_all(self, *, reason: str = "wake") -> Dict[str, Any]:
         with self._lock:
@@ -613,13 +682,29 @@ class ProcessEcoController:
             was_active = self._active or bool(entries)
             self._active = False
             self._tracked.clear()
-            ProcessEcoStateStore.clear(path=self._state_path)
         stats = self._restore_entries(entries)
+        failed_entries = stats.pop("failed_entries", [])
+        with self._lock:
+            if failed_entries:
+                for fe in failed_entries:
+                    fpid = int(fe.get("pid") or 0)
+                    if fpid > 4 and fpid not in self._tracked:
+                        self._tracked[fpid] = fe
+                self._persist_locked()
+            elif not self._tracked:
+                ProcessEcoStateStore.clear(path=self._state_path)
         if was_active and entries:
-            self._log(
-                f"⚡ [进程Eco] 已恢复 {stats['restored']} 个程序的默认性能与优先级"
-                + (f"（跳过已退出 {stats['gone']} 个）" if stats["gone"] else "")
-            )
+            extra_parts = []
+            if stats["gone"]:
+                extra_parts.append(f"跳过已退出 {stats['gone']} 个")
+            if stats["skipped_recycled"]:
+                extra_parts.append(f"跳过复用PID {stats['skipped_recycled']} 个")
+            if stats["failed"]:
+                extra_parts.append(f"失败保留待重试 {stats['failed']} 个")
+            if stats["dropped"]:
+                extra_parts.append(f"超重试上限放弃 {stats['dropped']} 个")
+            extra_txt = f"（{'，'.join(extra_parts)}）" if extra_parts else ""
+            self._log(f"⚡ [进程Eco] 已恢复 {stats['restored']} 个程序的默认性能与优先级{extra_txt}")
         return stats
 
     def recover_stale_throttled(self) -> int:
@@ -629,9 +714,19 @@ class ProcessEcoController:
         if not entries:
             return 0
         stats = self._restore_entries(entries)
-        ProcessEcoStateStore.clear(path=self._state_path)
-        if stats["restored"] > 0:
-            self._log(f"♻️ [进程Eco] 启动自愈：已恢复上次残留的 {stats['restored']} 个进程默认性能")
+        failed_entries = stats.pop("failed_entries", [])
+        if failed_entries:
+            ProcessEcoStateStore.save(
+                {"active": False, "updated_at": time.time(), "tracked": failed_entries},
+                path=self._state_path,
+            )
+        else:
+            ProcessEcoStateStore.clear(path=self._state_path)
+        if stats["restored"] > 0 or stats["failed"] > 0:
+            self._log(
+                f"♻️ [进程Eco] 启动自愈：已恢复上次残留的 {stats['restored']} 个进程默认性能"
+                + (f"（失败保留 {stats['failed']} 个）" if stats["failed"] else "")
+            )
         return stats["restored"]
 
 

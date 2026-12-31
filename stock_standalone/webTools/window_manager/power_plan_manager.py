@@ -2154,7 +2154,9 @@ class PowerPlanWorker(QThread):
                 elif (now_mono - self._last_proc_eco_sweep_mono) >= 60.0:
                     self._process_eco.sweep_new_processes(exclude_names=excludes)
                     self._last_proc_eco_sweep_mono = now_mono
-            elif self._process_eco.is_active():
+            elif self._process_eco.is_active() or (
+                hasattr(self._process_eco, "tracked_count") and self._process_eco.tracked_count() > 0
+            ):
                 self._process_eco.restore_all(reason="wake")
 
         # 可选闭源行情软件低功耗挂起 / 唤醒毫秒级恢复（严格白名单，默认关闭，严禁挂起下单进程）

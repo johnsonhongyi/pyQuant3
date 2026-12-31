@@ -9022,19 +9022,6 @@ class ATSMainWindow(QMainWindow):
                 save_all_open_sbc_windows()
             except Exception as e_sbc:
                 print(f"[ATSMainWindow] Error persisting SBC dialogs on close: {e_sbc}")
-
-            # 3.1 统一安全关闭所有拉起的 SBC 独立子进程 (绝不残留后台孤儿进程)
-            try:
-                from ats.ui.sbc_launcher import close_all_sbc_processes
-                close_all_sbc_processes()
-            except Exception as e_proc:
-                print(f"[ATSMainWindow] Error closing SBC subprocesses: {e_proc}")
-
-            # 3.2 统一安全关闭拉起的新股次新超短检测工具独立子进程 (对齐 --sbc-holdings 退出规范)
-            try:
-                self._close_ipo_detector_async()
-            except Exception as e_ipo:
-                print(f"[ATSMainWindow] Error closing IPO detector subprocess: {e_ipo}")
         except Exception as e_persist:
             print(f"[ATSMainWindow] Error persisting active monitor dialogs on close: {e_persist}")
         

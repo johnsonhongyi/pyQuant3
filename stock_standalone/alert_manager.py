@@ -522,6 +522,8 @@ class AlertManager:
                 except Exception:
                     _fb_wait = 1.0
                 msg = self.feedback_queue.get(timeout=_fb_wait)
+                if msg is None:
+                    break
                 etype, key, *meta = msg
                 if meta and meta[0]:
                     meta[0](etype, meta[1], meta[3], meta[4])
@@ -671,6 +673,10 @@ class AlertManager:
         if timer is not None:
             timer.cancel()
         self.voice_queue.put_nowait({'message': 'STOP_COMMAND'})
+        try:
+            self.feedback_queue.put_nowait(None)
+        except Exception:
+            pass
         deadline = time.monotonic() + 2.0
         workers = (self.process, getattr(self, '_feedback_thread', None), timer)
         pending = []
