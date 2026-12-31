@@ -2138,6 +2138,8 @@ def _compact_copy_sibling_nodes(src_path, dst_path, skip_table=None):
     copied_names = []
     expected_names = []
     with tables.open_file(src_path, mode='r') as src, tables.open_file(dst_path, mode='w') as dst:
+        for attr_name in src.root._v_attrs._f_list('user'):
+            dst.root._v_attrs[attr_name] = src.root._v_attrs[attr_name]
         for child in src.root._f_iter_nodes():
             name = child._v_name
             if skip_name is not None and name == skip_name:

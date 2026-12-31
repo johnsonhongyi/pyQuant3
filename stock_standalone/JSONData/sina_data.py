@@ -1197,11 +1197,8 @@ class Sina:
             raise IOError("All Sina quote chunks failed to respond")
 
     def _get_or_load_multiindex_hist(self, h5_mi_fname: str, h5_mi_table: str) -> pd.DataFrame:
-        """Borrow full history through the existing physical-version cache."""
-        return h5a.load_hdf_db(
-            h5_mi_fname, h5_mi_table, timelimit=False,
-            MultiIndex=True, _share_cache=True,
-        )
+        """Borrow full history through the SingleFlight + physical-version cache."""
+        return self._load_hdf_hist_unified(fname=h5_mi_fname, table=h5_mi_table)
 
     def fill_other_data(self, df):
         time_s = time.time()
@@ -1247,12 +1244,13 @@ class Sina:
                 if 'nclose' not in df_final.columns:
                     df_final['nclose'] = df_final['close']
             else:
-                # 正常更新逻辑：先更新增量，再合并 (仅限 all 流程)
+                # 正常更新逻辑：agg_data 已健康时仅借用当前已缓存的历史轨迹，不再无条件触发 500万+ 行整表重读
                 h5_mi_fname = 'sina_MultiIndex_data'
                 l_limit_time = int(cct.sina_limit_time)
                 h5_mi_table = 'all_' + str(l_limit_time)
-                # h5_hist = h5a.load_hdf_db(h5_mi_fname, h5_mi_table, timelimit=False, MultiIndex=True)
-                h5_hist = self._get_or_load_multiindex_hist(h5_mi_fname, h5_mi_table)
+                _, h5_hist = self._get_cached_hdf_history(h5_mi_fname, h5_mi_table)
+                if h5_hist is None:
+                    h5_hist = pd.DataFrame()
                 self._update_agg_cache(df, h5_hist)
                 agg_data = self.agg_cache.getkey('agg_metrics')
                 # ⚡ [CORE-FIX] 交换参数顺序：让新数据 df 覆盖旧缓存 agg_data
