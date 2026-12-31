@@ -365,6 +365,7 @@ class PowerPlanStore:
         "display_eco_turn_off_screen": True,
         "process_eco_enabled": True,
         "process_eco_exclude_names": "",
+        "process_eco_use_builtin_excludes": True,
         "process_suspend_enabled": False,
         "process_suspend_names": "mainfree.exe, TdxW.exe, hexin.exe, hxperformance.exe, HxExternal.exe",
         "process_suspend_delay_sec": 60,
@@ -2147,12 +2148,19 @@ class PowerPlanWorker(QThread):
         if self._process_eco is not None:
             proc_eco_on = bool(cfg.get("process_eco_enabled", True))
             excludes = cfg.get("process_eco_exclude_names", "")
+            use_builtin_excludes = bool(cfg.get("process_eco_use_builtin_excludes", True))
             if target == "low" and proc_eco_on:
                 if not self._process_eco.is_active():
-                    self._process_eco.enter_eco_mode(exclude_names=excludes)
+                    self._process_eco.enter_eco_mode(
+                        exclude_names=excludes,
+                        use_builtin_excludes=use_builtin_excludes,
+                    )
                     self._last_proc_eco_sweep_mono = now_mono
                 elif (now_mono - self._last_proc_eco_sweep_mono) >= 60.0:
-                    self._process_eco.sweep_new_processes(exclude_names=excludes)
+                    self._process_eco.sweep_new_processes(
+                        exclude_names=excludes,
+                        use_builtin_excludes=use_builtin_excludes,
+                    )
                     self._last_proc_eco_sweep_mono = now_mono
             elif self._process_eco.is_active() or (
                 hasattr(self._process_eco, "tracked_count") and self._process_eco.tracked_count() > 0
@@ -2879,6 +2887,22 @@ if _HAS_QT:
             )
             v4.addWidget(self.chk_process_eco)
 
+            hd_eco_wl = QHBoxLayout()
+            hd_eco_wl.setSpacing(6)
+            lbl_eco_wl = QLabel("Eco白名单(不节流):")
+            hd_eco_wl.addWidget(lbl_eco_wl)
+            self.edt_process_eco_excludes = QLineEdit()
+            self.edt_process_eco_excludes.setPlaceholderText("逗号分隔的进程名，如 msedgewebview2.exe, ditto.exe（留空且关闭内置=全部进Eco）")
+            hd_eco_wl.addWidget(self.edt_process_eco_excludes, 1)
+            self.chk_process_eco_builtin = QCheckBox("含内置保护")
+            self.chk_process_eco_builtin.setToolTip("勾选时自动保护内置的系统/输入法/WebView2等进程；取消后仅按左侧白名单排除")
+            hd_eco_wl.addWidget(self.chk_process_eco_builtin)
+            self.btn_edit_eco_excludes = QPushButton("✏️ 编辑白名单")
+            self.btn_edit_eco_excludes.setToolTip("打开可视化白名单编辑器，支持新增、修改、删除或恢复默认保护项")
+            self.btn_edit_eco_excludes.clicked.connect(self._open_eco_whitelist_dialog)
+            hd_eco_wl.addWidget(self.btn_edit_eco_excludes)
+            v4.addLayout(hd_eco_wl)
+
             hd_fnq = QHBoxLayout()
             hd_fnq.setSpacing(6)
             self.chk_legion_fnq = QCheckBox("联动拯救者 Fn+Q（低功耗→安静蓝灯 / 常规→均衡白灯，需先注册任务）")
@@ -3156,6 +3180,8 @@ if _HAS_QT:
             self.chk_return_console.setChecked(bool(self.cfg.get("display_eco_return_console", False)))
             self.chk_dwm_auto_restart.setChecked(bool(self.cfg.get("dwm_auto_restart_enabled", True)))
             self.chk_process_eco.setChecked(bool(self.cfg.get("process_eco_enabled", True)))
+            self.edt_process_eco_excludes.setText(str(self.cfg.get("process_eco_exclude_names", "")))
+            self.chk_process_eco_builtin.setChecked(bool(self.cfg.get("process_eco_use_builtin_excludes", True)))
             self.chk_process_suspend.setChecked(bool(self.cfg.get("process_suspend_enabled", False)))
             self.edt_process_suspend_names.setText(
                 str(self.cfg.get("process_suspend_names", "mainfree.exe, TdxW.exe, hexin.exe, hxperformance.exe, HxExternal.exe"))
@@ -3675,6 +3701,8 @@ if _HAS_QT:
                 "display_eco_return_console": self.chk_return_console.isChecked(),
                 "dwm_auto_restart_enabled": self.chk_dwm_auto_restart.isChecked(),
                 "process_eco_enabled": self.chk_process_eco.isChecked(),
+                "process_eco_exclude_names": self.edt_process_eco_excludes.text().strip(),
+                "process_eco_use_builtin_excludes": self.chk_process_eco_builtin.isChecked(),
                 "process_suspend_enabled": self.chk_process_suspend.isChecked(),
                 "process_suspend_names": self.edt_process_suspend_names.text().strip(),
                 "legion_fnq_enabled": self.chk_legion_fnq.isChecked(),
@@ -3686,6 +3714,97 @@ if _HAS_QT:
                 new_cfg["high_perf_days"] = list(first_normal["days"])
                 new_cfg["use_trade_calendar"] = bool(first_normal.get("skip_holidays", False))
             return new_cfg
+
+        def _open_eco_whitelist_dialog(self):
+            try:
+                from .process_eco_controller import PROTECTED_PROCESS_NAMES, parse_exclude_names
+            except Exception:
+                from process_eco_controller import PROTECTED_PROCESS_NAMES, parse_exclude_names
+
+            dlg = QDialog(self)
+            dlg.setWindowTitle("编辑 EcoQoS 排除白名单（不节流进程）")
+            dlg.resize(520, 420)
+            lay = QVBoxLayout(dlg)
+            tip = QLabel("列表中的进程在低功耗闲置时【不会】进入 EcoQoS；可自由添加、编辑、删除或恢复默认。")
+            tip.setWordWrap(True)
+            lay.addWidget(tip)
+
+            lst = QListWidget()
+            if self.chk_process_eco_builtin.isChecked():
+                seed = sorted(PROTECTED_PROCESS_NAMES | parse_exclude_names(self.edt_process_eco_excludes.text()))
+            else:
+                seed = sorted(parse_exclude_names(self.edt_process_eco_excludes.text()))
+            for nm in seed:
+                lst.addItem(nm)
+            lay.addWidget(lst, 1)
+
+            row_add = QHBoxLayout()
+            edt_item = QLineEdit()
+            edt_item.setPlaceholderText("输入进程名，如 msedgewebview2.exe")
+            row_add.addWidget(edt_item, 1)
+            btn_add = QPushButton("➕ 添加")
+            btn_upd = QPushButton("✏️ 修改选中")
+            btn_del = QPushButton("🗑️ 删除选中")
+            btn_rst = QPushButton("↩ 恢复默认")
+            row_add.addWidget(btn_add)
+            row_add.addWidget(btn_upd)
+            row_add.addWidget(btn_del)
+            row_add.addWidget(btn_rst)
+            lay.addLayout(row_add)
+
+            def _add():
+                val = edt_item.text().strip().lower()
+                if not val:
+                    return
+                for i in range(lst.count()):
+                    if lst.item(i).text().strip().lower() == val:
+                        lst.setCurrentRow(i)
+                        return
+                lst.addItem(val)
+                edt_item.clear()
+
+            def _upd():
+                row = lst.currentRow()
+                val = edt_item.text().strip().lower()
+                if row >= 0 and val:
+                    lst.item(row).setText(val)
+
+            def _del():
+                for item in lst.selectedItems():
+                    lst.takeItem(lst.row(item))
+
+            def _rst():
+                lst.clear()
+                for nm in sorted(PROTECTED_PROCESS_NAMES):
+                    lst.addItem(nm)
+
+            def _sync_input():
+                it = lst.currentItem()
+                if it is not None:
+                    edt_item.setText(it.text())
+
+            lst.currentItemChanged.connect(lambda cur, _prev: _sync_input())
+            btn_add.clicked.connect(_add)
+            btn_upd.clicked.connect(_upd)
+            btn_del.clicked.connect(_del)
+            btn_rst.clicked.connect(_rst)
+
+            btns = QHBoxLayout()
+            btns.addStretch(1)
+            btn_ok = QPushButton("确定")
+            btn_cancel = QPushButton("取消")
+            btn_ok.clicked.connect(dlg.accept)
+            btn_cancel.clicked.connect(dlg.reject)
+            btns.addWidget(btn_ok)
+            btns.addWidget(btn_cancel)
+            lay.addLayout(btns)
+
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                names = [lst.item(i).text().strip().lower() for i in range(lst.count()) if lst.item(i).text().strip()]
+                new_text = ", ".join(dict.fromkeys(names))
+                self.edt_process_eco_excludes.setText(new_text)
+                self.chk_process_eco_builtin.setChecked(False)
+                self._log(f"📋 已更新 EcoQoS 白名单（{len(names)} 项，已关闭内置固定名单）；请点击「💾 保存并应用」生效")
 
         def _open_suspend_whitelist_dialog(self):
             dlg = SuspendWhitelistDialog(

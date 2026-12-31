@@ -7,7 +7,6 @@ set "_BATCH_CP65001_INIT=1"
 chcp 65001 >nul
 cmd /d /c ""%~f0" %*"
 set "_RC=%ERRORLEVEL%"
-chcp 936 >nul 2>&1
 exit /b %_RC%
 :_CP65001_READY
 setlocal enabledelayedexpansion

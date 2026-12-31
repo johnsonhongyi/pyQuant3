@@ -514,14 +514,21 @@ class ProcessEcoController:
         with self._lock:
             return len(self._tracked)
 
-    def _is_eligible(self, info: Dict[str, Any], extra_excludes: Set[str]) -> bool:
+    def _is_eligible(
+        self,
+        info: Dict[str, Any],
+        extra_excludes: Set[str],
+        use_builtin_excludes: bool = True,
+    ) -> bool:
         pid = int(info.get("pid") or 0)
         if pid <= 4 or pid in self._self_pids:
             return False
         name = str(info.get("name") or "").strip().lower()
         if not name:
             return False
-        if name in PROTECTED_PROCESS_NAMES or name in extra_excludes:
+        if use_builtin_excludes and name in PROTECTED_PROCESS_NAMES:
+            return False
+        if name in extra_excludes:
             return False
         if name in ("python.exe", "pythonw.exe") and _is_build_python_cmdline(info.get("cmdline")):
             return False
@@ -563,14 +570,18 @@ class ProcessEcoController:
             path=self._state_path,
         )
 
-    def _apply_to_untracked(self, extra_excludes: Set[str]) -> List[Dict[str, Any]]:
+    def _apply_to_untracked(
+        self,
+        extra_excludes: Set[str],
+        use_builtin_excludes: bool = True,
+    ) -> List[Dict[str, Any]]:
         newly_added: List[Dict[str, Any]] = []
         for info in self._iter_procs():
             try:
                 pid = int(info.get("pid") or 0)
                 if pid in self._tracked:
                     continue
-                if not self._is_eligible(info, extra_excludes):
+                if not self._is_eligible(info, extra_excludes, use_builtin_excludes=use_builtin_excludes):
                     continue
                 orig_prio = self._apply_eco(pid)
                 if orig_prio is None:
@@ -587,10 +598,14 @@ class ProcessEcoController:
                 continue
         return newly_added
 
-    def enter_eco_mode(self, exclude_names: Any = None) -> Dict[str, Any]:
+    def enter_eco_mode(
+        self,
+        exclude_names: Any = None,
+        use_builtin_excludes: bool = True,
+    ) -> Dict[str, Any]:
         excludes = parse_exclude_names(exclude_names)
         with self._lock:
-            newly_added = self._apply_to_untracked(excludes)
+            newly_added = self._apply_to_untracked(excludes, use_builtin_excludes=use_builtin_excludes)
             self._active = True
             self._persist_locked()
             total = len(self._tracked)
@@ -598,12 +613,16 @@ class ProcessEcoController:
         self._log(f"🌿 [进程Eco] 已将 {total} 个打开的程序切入 EcoQoS 效率模式{sample}，唤醒将自动还原")
         return {"active": True, "added": len(newly_added), "total": total}
 
-    def sweep_new_processes(self, exclude_names: Any = None) -> Dict[str, Any]:
+    def sweep_new_processes(
+        self,
+        exclude_names: Any = None,
+        use_builtin_excludes: bool = True,
+    ) -> Dict[str, Any]:
         excludes = parse_exclude_names(exclude_names)
         with self._lock:
             if not self._active:
                 return {"active": False, "added": 0, "total": len(self._tracked)}
-            newly_added = self._apply_to_untracked(excludes)
+            newly_added = self._apply_to_untracked(excludes, use_builtin_excludes=use_builtin_excludes)
             if newly_added:
                 self._persist_locked()
                 sample = self._format_sample_names(newly_added)

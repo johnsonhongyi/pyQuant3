@@ -1941,6 +1941,27 @@ class DisplayEcoController:
                     self._maybe_turn_off_monitor(cfg, manual=manual)
                     return True, "复位前复查独显已进入 D3 休眠"
 
+                # 日常场景下先温和等待独显自然回落 D3：每 6s 零唤醒轮询一次，最多等待 30s；
+                # 仅在 30s 后仍停留在 D0 时才执行 ResetDGPU，避免不必要的内核软复位。
+                self._log(f"⏳ [{prefix_label}] 独显仍停 {pre_state}，先每 6s 观察一次（最长 30s）是否自然进入 D3...")
+                natural_state, natural_waited = self._poll_dgpu_for_d3(
+                    first_wait_sec=6.0, total_wait_sec=30.0, interval_sec=6.0
+                )
+                if natural_state is None:
+                    self._log(f"⚡ [{prefix_label}] 检测到唤醒恢复，跳过后续自然等待与 ResetDGPU")
+                    return False, "已被唤醒中断"
+                if natural_state == "D3":
+                    state["last_dgpu_state"] = "D3"
+                    state["last_dgpu_checked_at"] = time.time()
+                    state["last_dgpu_holders"] = []
+                    DisplayEcoStateStore.save(state, path=self._state_path)
+                    self._log(
+                        f"✅ [{prefix_label}] 等待 {natural_waited:.0f}s 后 RTX 独显自然进入 D3（0W 休眠），跳过 ResetDGPU"
+                    )
+                    self._maybe_turn_off_monitor(cfg, manual=manual)
+                    return True, "自然等待后独显进入 D3 休眠"
+                pre_state = natural_state
+
                 # 无论是否开启「温和释放外壳进程」，复位前记录独显占用供日志排查（复用第 2 层结果避免多调 nvidia-smi）：
                 # 若仍停 D0 则继续执行 ResetDGPU（配合进 D3 后延迟 5s 静默刷新 dwm.exe），不再因轻常驻软件沾卡而被长期拦在 D0
                 diag_pre = layer2_diag if layer2_diag is not None else self._get_inspect_dgpu()
