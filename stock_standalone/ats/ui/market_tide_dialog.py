@@ -3571,7 +3571,22 @@ class TidePlot(QWidget):
                 kval = np.isfinite(stk_z)
                 z_span = max(1.0, float(z_max - z_min))
                 clip_lo, clip_hi = z_min - 0.18 * z_span, z_max + 0.18 * z_span
-                stk_disp = np.clip(np.nan_to_num(stk_z, nan=0.0).astype(np.float64), clip_lo, clip_hi)
+                raw_arr = np.nan_to_num(stk_z, nan=0.0).astype(np.float64)
+                stk_disp = raw_arr.copy()
+                if kval.any():
+                    hi_band = 0.32 * z_span
+                    raw_max = float(np.max(raw_arr[kval]))
+                    raw_min = float(np.min(raw_arr[kval]))
+                    if raw_max > z_max:
+                        over = kval & (raw_arr > z_max)
+                        over_span = max(1e-6, raw_max - z_max)
+                        scale_hi = min(hi_band, over_span)
+                        stk_disp[over] = z_max + (raw_arr[over] - z_max) / over_span * scale_hi
+                    if raw_min < z_min:
+                        under = kval & (raw_arr < z_min)
+                        under_span = max(1e-6, z_min - raw_min)
+                        scale_lo = min(hi_band, under_span)
+                        stk_disp[under] = z_min - (z_min - raw_arr[under]) / under_span * scale_lo
                 same_half = self._connect_edges(stock_ticks, stk_disp, kval, gap_thr=max(2.5, peak * 0.75))
                 if len(stk_disp) >= 3:
                     tmp_k = stk_disp.copy()
@@ -6038,7 +6053,17 @@ class MarketTideDialog(QDialog):
                                    reference_day=_replay_previous_day(self.plot.replay, t) if self._multiday_linked else None)
 
     def _on_live_water_toggled(self, checked):
-        if not checked:
+        if checked:
+            metric = self.metric_box.currentData() or 'vwap_bias'
+            if metric not in LIVE_WATER_METRICS:
+                idx = self.metric_box.findData('vwap_bias')
+                if idx >= 0:
+                    prev = self.metric_box.blockSignals(True)
+                    try:
+                        self.metric_box.setCurrentIndex(idx)
+                    finally:
+                        self.metric_box.blockSignals(prev)
+        else:
             self._live_water_history.clear()
         self._refresh_live_water()
 
