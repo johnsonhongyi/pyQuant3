@@ -1754,15 +1754,15 @@ class PowerPlanWorker(QThread):
         )
         return True
 
-    def _notify_antigravity_low_power_ready(self) -> None:
+    def _notify_antigravity_low_power_ready(self, *, async_run: bool = True) -> bool:
         if "PYTEST_CURRENT_TEST" in os.environ:
-            return
+            return False
         try:
             from . import antigravity_autostart
             ctrl = antigravity_autostart.get_global_controller(on_log=self._emit_status_safe)
-            ctrl.notify_low_power_ready()
+            return bool(ctrl.notify_low_power_ready(async_run=async_run))
         except Exception:
-            pass
+            return False
 
     def _begin_dwm_virtual_idle(self, now_mono: float, current_idle_sec: float) -> None:
         """启动 DWM 重启后的自适应单调闲置跟踪：吸收 OS idle 归零，真实键鼠移动仍瞬间唤醒。"""
@@ -2132,7 +2132,13 @@ class PowerPlanWorker(QThread):
                             try:
                                 self._display_eco.enter_internal_eco(_cfg, manual=False)
                             finally:
-                                self._notify_antigravity_low_power_ready()
+                                ag_triggered = self._notify_antigravity_low_power_ready(async_run=False)
+                                if (
+                                    ag_triggered
+                                    and self._display_eco.is_auto_switched_to_internal()
+                                    and not self._display_eco._cancel_eco_event.is_set()
+                                ):
+                                    self._display_eco._maybe_turn_off_monitor(_cfg, manual=False)
 
                         self._start_display_eco_async(
                             _enter_and_notify,
@@ -2168,6 +2174,10 @@ class PowerPlanWorker(QThread):
                         and self._display_eco.is_workstation_locked()
                     )
                     if is_local and not is_locked:
+                        # 真实本地唤醒：立即置位取消事件，打断正在进行的 ResetDGPU / DWM / Explorer 节能等待
+                        cancel_ev = getattr(self._display_eco, "_cancel_eco_event", None)
+                        if cancel_ev is not None:
+                            cancel_ev.set()
                         self._start_display_eco_async(
                             lambda: self._display_eco.restore_dual_screen(force=False),
                             "DisplayEcoAutoRestore",
