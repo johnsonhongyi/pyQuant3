@@ -229,6 +229,12 @@ if __name__ == '__main__':
         elif arg_lower in ['--agent-hub', '-agent-hub', '--agenthub', '-agenthub']:
             ag_action = 'hub'
             use_ui = False
+        elif arg_lower in ['--ag-refresh', '-ag-refresh']:
+            ag_action = 'refresh'
+            use_ui = False
+        elif arg_lower in ['--ag-refresh-dry-run', '-ag-refresh-dry-run']:
+            ag_action = 'refresh-dry-run'
+            use_ui = False
         elif arg_lower == '-log':
             debug_mode = True
             if i + 1 < len(sys.argv):
@@ -260,6 +266,8 @@ if __name__ == '__main__':
         print("  --ag-sync             立即执行一次从 Antigravity 到 Antigravity IDE 状态同步。")
         print("  --ag-backup           备份当前活跃 Antigravity 账户配置到本地配置库。")
         print("  --ag-daemon           以命令行守护进程模式运行 Antigravity 变动监听与自动同步。")
+        print("  --ag-refresh          按配置立即执行一次 Antigravity 账户自动刷新保鲜与自动备份。")
+        print("  --ag-refresh-dry-run  只读预览 Antigravity 自动刷新配置与待刷新候选账户。")
         print("  -log <level>          开启调试模式并指定级别 (例如: -log debug)。\n")
         sys.exit(0)
 
@@ -408,6 +416,31 @@ if __name__ == '__main__':
             # 实际工程根目录显式传入 Agent Hub，避免 Path.resolve() 访问失效路径。
             run_agent_hub(project_root=app_root)
             sys.exit(0)
+
+        elif ag_action in ('refresh', 'refresh-dry-run'):
+            from window_manager import antigravity_manager
+            cfg = antigravity_manager.get_auto_refresh_config()
+            print(
+                f"\n[Antigravity AutoRefresh] enabled={cfg.get('enabled')} "
+                f"time={cfg.get('schedule_hour', 3):02d}:{cfg.get('schedule_minute', 0):02d} "
+                f"stale_days={cfg.get('stale_days', 3.0)} accounts={cfg.get('accounts')}"
+            )
+            if ag_action == 'refresh-dry-run':
+                candidates = antigravity_manager.get_account_refresh_candidates()
+                print(f"[Antigravity AutoRefresh DryRun] 候选刷新账户 ({len(candidates)} 个):")
+                for c in candidates:
+                    print(
+                        f"  - {c['email']} age_days={c['age_days']} "
+                        f"is_expired={c['is_expired']} expired_days={c['expired_days']} "
+                        f"has_refresh={c['has_refresh_token']}"
+                    )
+                sys.exit(0)
+            res = antigravity_manager.run_auto_refresh_cycle(force=True)
+            print(f"[Antigravity AutoRefresh] {res.get('summary') or res.get('reason')}")
+            for item in (res.get("results") or []):
+                print(f"  - {item.get('email')}: {item.get('status')} | {item.get('message') or ''}")
+            print("")
+            sys.exit(0 if res.get("ran") else 1)
 
     # 7. 关键隔离：只有在启动 UI 模式时才去检查单实例并唤醒已有 UI 视窗；
     # 纯命令行 CLI 模式 (-cli) 绝对不去唤醒/打开 UI 窗口！

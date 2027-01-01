@@ -27,6 +27,7 @@ APP_EXE_PATH = os.path.expandvars(r"%LOCALAPPDATA%\Programs\antigravity\Antigrav
 APP_NAME = "Antigravity 客户端"
 APP_TITLE = "🚀 Antigravity (桌面端)"
 APP_STORAGE_PATH = os.path.expandvars(r"%APPDATA%\Antigravity\app_storage.json")
+APP_CREDENTIAL_SCOPE_PATH = os.path.expandvars(r"%APPDATA%\Antigravity\credential-user-scope")
 APP_LOGIN_STORAGE_KEY_NEW = "agy.onboarding.lastLoginUsername"
 APP_LOGIN_STORAGE_KEY = "jetski.onboarding.lastLoginUsername"
 APP_PROFILE_LOGIN_KEY = "__app_last_login_username"
@@ -40,6 +41,7 @@ APP_PROFILE_CRED_BLOB_KEY = "__app_credential_dpapi_b64"
 APP_PROFILE_CRED_USER_KEY = "__app_credential_username"
 APP_PROFILE_CRED_PERSIST_KEY = "__app_credential_persist"
 APP_PROFILE_CRED_TARGET_KEY = "__app_credential_target"
+APP_PROFILE_CRED_SCOPE_KEY = "__app_credential_user_scope"
 APP_PROFILE_VERIFIED_KEY = "__app_live_verified"
 
 # 2. 编辑器集成环境 Antigravity IDE
@@ -112,6 +114,34 @@ def _write_app_login_username(email: str) -> bool:
         return True
     except Exception as e:
         logger.error(f"写入 Antigravity app_storage.json 登录账号失败: {e}")
+        return False
+
+
+def _read_app_credential_scope() -> str:
+    """读取 %APPDATA%\\Antigravity\\credential-user-scope。"""
+    if not os.path.exists(APP_CREDENTIAL_SCOPE_PATH):
+        return ""
+    try:
+        with open(APP_CREDENTIAL_SCOPE_PATH, "r", encoding="utf-8", errors="ignore") as fp:
+            return fp.read().strip()
+    except Exception:
+        return ""
+
+
+def _write_app_credential_scope(scope: str) -> bool:
+    """原子写回 %APPDATA%\\Antigravity\\credential-user-scope。"""
+    scope = str(scope or "").strip()
+    if not scope:
+        return False
+    try:
+        ensure_db_dir(APP_CREDENTIAL_SCOPE_PATH)
+        temp = APP_CREDENTIAL_SCOPE_PATH + f".tmp_{int(time.time() * 1000)}"
+        with open(temp, "w", encoding="utf-8") as fp:
+            fp.write(scope)
+        os.replace(temp, APP_CREDENTIAL_SCOPE_PATH)
+        return True
+    except Exception as e:
+        logger.warning(f"写入 Antigravity credential-user-scope 失败: {e}")
         return False
 
 
@@ -250,12 +280,16 @@ def _capture_app_credential_snapshot() -> dict:
         logger.warning("对 Antigravity 安全凭据执行 DPAPI 加密失败")
         return {}
 
-    return {
+    snap = {
         APP_PROFILE_CRED_BLOB_KEY: base64.b64encode(protected_bytes).decode("ascii"),
         APP_PROFILE_CRED_USER_KEY: username,
         APP_PROFILE_CRED_PERSIST_KEY: persist,
         APP_PROFILE_CRED_TARGET_KEY: matched_target or APP_CREDENTIAL_TARGET,
     }
+    scope_val = _read_app_credential_scope()
+    if scope_val:
+        snap[APP_PROFILE_CRED_SCOPE_KEY] = scope_val
+    return snap
 
 
 def _write_generic_credential_blob(target: str, username: str, blob: bytes, persist: int = 2) -> bool:
@@ -381,6 +415,59 @@ def _extract_credential_id_token_email(cred_or_profile: dict) -> str:
     except Exception:
         pass
     return ""
+
+
+def _inspect_credential_snapshot_health(cred_or_profile: dict) -> dict:
+    """只读检查 DPAPI 凭据快照的元数据健康度（不输出任何 token 内容）。"""
+    result = {
+        "ok": False,
+        "id_token_email": "",
+        "has_refresh_token": False,
+        "expiry_iso": "",
+        "is_expired": False,
+        "expired_days": 0.0,
+        "writer_id": "",
+    }
+    if not cred_or_profile or not cred_or_profile.get(APP_PROFILE_CRED_BLOB_KEY):
+        return result
+    blob = _unprotect_dpapi_blob(cred_or_profile.get(APP_PROFILE_CRED_BLOB_KEY, ""))
+    if not blob:
+        return result
+    try:
+        obj = json.loads(blob.decode("utf-8", errors="ignore"))
+        if not isinstance(obj, dict):
+            return result
+        result["ok"] = True
+        result["id_token_email"] = str(obj.get("id_token_email") or "").strip().lower()
+        result["writer_id"] = str(obj.get("writer_id") or "")
+        tok = obj.get("token")
+        if isinstance(tok, dict):
+            result["has_refresh_token"] = bool(tok.get("refresh_token"))
+            exp_raw = str(tok.get("expiry") or tok.get("expires_at") or tok.get("expiry_date") or "").strip()
+            result["expiry_iso"] = exp_raw
+            if exp_raw:
+                try:
+                    # 兼容 Python 3.9 fromisoformat（截断超过6位的小数秒，如 2899720）
+                    norm = exp_raw.replace("Z", "+00:00")
+                    if "." in norm:
+                        head, rest = norm.split(".", 1)
+                        tz_idx = max(rest.find("+"), rest.find("-"))
+                        if tz_idx != -1:
+                            frac, tz = rest[:tz_idx], rest[tz_idx:]
+                            norm = f"{head}.{frac[:6]}{tz}"
+                    dt = datetime.fromisoformat(norm)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    now = datetime.now(timezone.utc)
+                    delta = (now - dt.astimezone(timezone.utc)).total_seconds()
+                    if delta > 0:
+                        result["is_expired"] = True
+                        result["expired_days"] = round(delta / 86400.0, 1)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return result
 
 
 def _read_credential_blob(target: str):
@@ -532,6 +619,9 @@ def _restore_app_credential_snapshot(profile: dict, target: str = "") -> bool:
         int(profile.get(APP_PROFILE_CRED_PERSIST_KEY, 2) or 2),
     )
     if ok:
+        scope_val = str(profile.get(APP_PROFILE_CRED_SCOPE_KEY) or "").strip()
+        if scope_val:
+            _write_app_credential_scope(scope_val)
         logger.info(f"已写入 Antigravity App 系统凭据目标: {resolved_target}")
     return ok
 
@@ -872,6 +962,12 @@ def _launch_antigravity_app() -> bool:
         return False
     try:
         import subprocess
+        try:
+            from .antigravity_autostart import resolve_antigravity_launch_args
+            launch_args = resolve_antigravity_launch_args(APP_EXE_PATH)
+        except Exception:
+            launch_args = []
+        cmd = [APP_EXE_PATH, *launch_args]
         creationflags = 0
         if sys.platform == "win32":
             creationflags = (
@@ -879,11 +975,12 @@ def _launch_antigravity_app() -> bool:
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
             )
         subprocess.Popen(
-            [APP_EXE_PATH],
+            cmd,
             cwd=os.path.dirname(APP_EXE_PATH) or None,
             close_fds=True,
             creationflags=creationflags,
         )
+        logger.info(f"启动 Antigravity App: {cmd}")
         return True
     except Exception as e:
         logger.error(f"启动 Antigravity App 失败: {type(e).__name__}")
@@ -1777,6 +1874,13 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
 
     # 若当前系统存在 Windows 凭据则采集用于失败回滚；若不存在（如未登录/已被清理）不阻断切换。
     previous_credential = _capture_app_credential_snapshot() or {}
+    cred_health = _inspect_credential_snapshot_health(profile)
+    if cred_health.get("is_expired"):
+        logger.warning(
+            f"账户 {mask_email(email)} 的 access_token 快照已过期约 "
+            f"{cred_health.get('expired_days')} 天（has_refresh_token={cred_health.get('has_refresh_token')}），"
+            "将尝试切换并在启动后由客户端自动刷新或提示重新验证。"
+        )
 
     recorded_target = str(profile.get(APP_PROFILE_CRED_TARGET_KEY) or "").strip()
     active_target = _active_app_credential_target()
@@ -1873,9 +1977,15 @@ def _switch_app_account(target: str, accounts_dir: str = ACCOUNTS_DIR) -> tuple:
                 pass
 
         user_summary = matched.get("masked_summary") or mask_email(email)
+        expire_note = ""
+        if cred_health.get("is_expired"):
+            expire_note = (
+                f" ⚠️ 注意：该账户快照 access_token 已过期约 {cred_health.get('expired_days')} 天；"
+                "若客户端弹出重新登录验证，请在客户端登录一次并重新执行“备份客户端当前”。"
+            )
         msg = (
-            f"已真实切换 Antigravity App 至 {user_summary}；"
-            f"LanguageServer 在线回读验证通过（写入 {count} 项 App 状态）。"
+            f"已切换 Antigravity App 至 {user_summary}；"
+            f"系统凭据与状态已写入（{count} 项 App 状态）。{expire_note}"
         )
         logger.info(f"✅ {msg}")
         return True, msg
@@ -3097,5 +3207,326 @@ def get_antigravity_cli_info() -> dict:
         "commands": ["agy", "antigravity", "gemini"],
         "error": None
     }
+
+
+# ============================================================
+# 夜间/定时账户自动轮询刷新与自动备份引擎（可按账户独立开关）
+# ============================================================
+
+AUTO_REFRESH_CONFIG_FILENAME = "auto_refresh_config.json"
+DEFAULT_AUTO_REFRESH_CONFIG = {
+    "enabled": True,
+    "schedule_hour": 3,
+    "schedule_minute": 0,
+    "stale_days": 3.0,
+    "accounts": [],
+    "last_run_date": "",
+    "last_run_summary": "",
+}
+
+
+def _auto_refresh_config_path(accounts_dir: str = ACCOUNTS_DIR) -> str:
+    return os.path.join(accounts_dir, AUTO_REFRESH_CONFIG_FILENAME)
+
+
+def _discover_local_app_profile_emails(accounts_dir: str = ACCOUNTS_DIR) -> list:
+    """自适应扫描本机 app_profiles 目录下已建档的账户邮箱。"""
+    profile_dir = os.path.join(accounts_dir, APP_PROFILES_DIRNAME)
+    if not os.path.isdir(profile_dir):
+        return []
+    found = set()
+    for fname in os.listdir(profile_dir):
+        if not fname.endswith(".json") or fname.startswith("."):
+            continue
+        email = fname[:-5].strip().lower()
+        if "@" in email:
+            found.add(email)
+    return sorted(found)
+
+
+def get_auto_refresh_config(accounts_dir: str = ACCOUNTS_DIR, auto_create: bool = True) -> dict:
+    """读取自动定期刷新配置；新机器缺失时自动扫描本机账户并自适应构建配置文件。"""
+    cfg = dict(DEFAULT_AUTO_REFRESH_CONFIG)
+    cfg["accounts"] = []
+    path = _auto_refresh_config_path(accounts_dir)
+    if not os.path.exists(path):
+        discovered = _discover_local_app_profile_emails(accounts_dir)
+        cfg["accounts"] = discovered
+        if auto_create and os.path.isdir(accounts_dir):
+            save_auto_refresh_config(cfg, accounts_dir)
+        return cfg
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            loaded = json.load(fp)
+        if isinstance(loaded, dict):
+            cfg["enabled"] = bool(loaded.get("enabled", False))
+            cfg["schedule_hour"] = max(0, min(23, int(loaded.get("schedule_hour", 3))))
+            cfg["schedule_minute"] = max(0, min(59, int(loaded.get("schedule_minute", 0))))
+            cfg["stale_days"] = max(0.1, float(loaded.get("stale_days", 3.0)))
+            accts = loaded.get("accounts") or []
+            if isinstance(accts, list):
+                cfg["accounts"] = sorted(
+                    {str(e).strip().lower() for e in accts if str(e).strip()}
+                )
+            cfg["last_run_date"] = str(loaded.get("last_run_date") or "")
+            cfg["last_run_summary"] = str(loaded.get("last_run_summary") or "")
+    except Exception as e:
+        logger.warning(f"读取 Antigravity 自动刷新配置失败: {e}")
+    return cfg
+
+
+def save_auto_refresh_config(cfg: dict, accounts_dir: str = ACCOUNTS_DIR) -> bool:
+    """原子保存自动定期刷新配置。"""
+    os.makedirs(accounts_dir, exist_ok=True)
+    normalized = dict(DEFAULT_AUTO_REFRESH_CONFIG)
+    normalized["enabled"] = bool(cfg.get("enabled", False))
+    normalized["schedule_hour"] = max(0, min(23, int(cfg.get("schedule_hour", 3))))
+    normalized["schedule_minute"] = max(0, min(59, int(cfg.get("schedule_minute", 0))))
+    normalized["stale_days"] = max(0.1, float(cfg.get("stale_days", 3.0)))
+    accts = cfg.get("accounts") or []
+    normalized["accounts"] = sorted(
+        {str(e).strip().lower() for e in accts if str(e).strip()}
+    )
+    normalized["last_run_date"] = str(cfg.get("last_run_date") or "")
+    normalized["last_run_summary"] = str(cfg.get("last_run_summary") or "")
+
+    path = _auto_refresh_config_path(accounts_dir)
+    temp = path + f".tmp_{int(time.time() * 1000)}"
+    try:
+        with open(temp, "w", encoding="utf-8") as fp:
+            json.dump(normalized, fp, indent=2, ensure_ascii=False)
+        os.replace(temp, path)
+        return True
+    except Exception as e:
+        logger.error(f"保存 Antigravity 自动刷新配置失败: {e}")
+        return False
+
+
+def set_account_auto_refresh(email: str, enabled: bool, accounts_dir: str = ACCOUNTS_DIR) -> dict:
+    """按单个账户邮箱开启或关闭自动定期刷新。"""
+    em = str(email or "").strip().lower()
+    cfg = get_auto_refresh_config(accounts_dir)
+    if not em:
+        return cfg
+    accts = set(cfg.get("accounts") or [])
+    if enabled:
+        accts.add(em)
+    else:
+        accts.discard(em)
+    cfg["accounts"] = sorted(accts)
+    save_auto_refresh_config(cfg, accounts_dir)
+    return cfg
+
+
+def get_account_refresh_candidates(
+    accounts_dir: str = ACCOUNTS_DIR,
+    stale_days: float = None,
+    now_ts: float = None,
+    force: bool = False,
+) -> list:
+    """枚举已勾选自动刷新、且距上次更新/过期超过 stale_days 的账户候选列表。"""
+    cfg = get_auto_refresh_config(accounts_dir)
+    enabled_set = set(cfg.get("accounts") or [])
+    if not enabled_set:
+        return []
+    threshold_days = float(cfg.get("stale_days", 3.0) if stale_days is None else stale_days)
+    now_val = float(time.time() if now_ts is None else now_ts)
+
+    candidates = []
+    profile_dir = os.path.join(accounts_dir, APP_PROFILES_DIRNAME)
+    for email in sorted(enabled_set):
+        profile_path = os.path.join(profile_dir, f"{email}.json")
+        if not os.path.exists(profile_path):
+            continue
+        profile = _load_app_profile(email, accounts_dir)
+        if not _has_app_credential_snapshot(profile):
+            continue
+        health = _inspect_credential_snapshot_health(profile)
+        mtime = os.path.getmtime(profile_path)
+        age_days = round(max(0.0, (now_val - mtime) / 86400.0), 1)
+        expired_days = float(health.get("expired_days") or 0.0)
+        needs_refresh = force or (age_days >= threshold_days) or (
+            bool(health.get("is_expired")) and expired_days >= threshold_days
+        )
+        if needs_refresh:
+            candidates.append({
+                "email": email,
+                "age_days": age_days,
+                "expired_days": expired_days,
+                "is_expired": bool(health.get("is_expired")),
+                "expiry_iso": health.get("expiry_iso") or "",
+                "has_refresh_token": bool(health.get("has_refresh_token")),
+            })
+    return candidates
+
+
+def _wait_for_fresh_credential(
+    expected_email: str,
+    previous_expiry_iso: str = "",
+    timeout: float = 25.0,
+) -> tuple:
+    """等待客户端在后台刷新出新的 access_token expiry。返回 (refreshed_bool, new_expiry_iso)。"""
+    deadline = time.time() + max(1.0, float(timeout))
+    exp_email = str(expected_email or "").strip().lower()
+    while time.time() < deadline:
+        got = _read_credential_blob(_active_app_credential_target())
+        if got:
+            _, blob, _ = got
+            try:
+                obj = json.loads(blob.decode("utf-8", errors="ignore"))
+                cur_email = str(obj.get("id_token_email") or "").strip().lower()
+                tok = obj.get("token") if isinstance(obj.get("token"), dict) else {}
+                new_exp = str(tok.get("expiry") or tok.get("expires_at") or tok.get("expiry_date") or "").strip()
+                if cur_email == exp_email and new_exp and new_exp != previous_expiry_iso:
+                    return True, new_exp
+            except Exception:
+                pass
+        time.sleep(1.5)
+    return False, previous_expiry_iso
+
+
+def seconds_until_next_auto_refresh(
+    cfg: dict = None,
+    now_dt: datetime = None,
+    accounts_dir: str = ACCOUNTS_DIR,
+) -> float:
+    """计算距下一次定时保鲜唤醒的精确秒数（用于零轮询单次定时器）。未启用返回 -1.0。"""
+    if cfg is None:
+        cfg = get_auto_refresh_config(accounts_dir)
+    if not cfg.get("enabled"):
+        return -1.0
+    from datetime import timedelta
+    now_val = now_dt if now_dt is not None else datetime.now()
+    hour = max(0, min(23, int(cfg.get("schedule_hour", 3))))
+    minute = max(0, min(59, int(cfg.get("schedule_minute", 0))))
+    target = now_val.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if target <= now_val:
+        target = target + timedelta(days=1)
+    return max(5.0, (target - now_val).total_seconds())
+
+
+def run_auto_refresh_cycle(
+    accounts_dir: str = ACCOUNTS_DIR,
+    wait_refresh_timeout: float = 25.0,
+    force: bool = False,
+) -> dict:
+    """
+    执行一次夜间/定时账户凭证自动保鲜流程：
+    1. 仅处理 auto_refresh_config.json 中勾选的账户；
+    2. 逐个切换到过期/超期账户，等待客户端用 refresh_token 刷新出新 expiry；
+    3. 刷新成功后立即调用 backup_current_app_account() 覆盖快照（含 credential-user-scope）；
+    4. 无论中途是否失败，结束时尽力切回原本在线的账户。
+    """
+    cfg = get_auto_refresh_config(accounts_dir)
+    if not force and not cfg.get("enabled"):
+        return {"ran": False, "reason": "auto_refresh_disabled", "results": []}
+
+    candidates = get_account_refresh_candidates(accounts_dir=accounts_dir, force=force)
+    if not candidates:
+        summary = "无需刷新：所选账户均在有效期内"
+        cfg["last_run_date"] = datetime.now().strftime("%Y-%m-%d")
+        cfg["last_run_summary"] = summary
+        save_auto_refresh_config(cfg, accounts_dir)
+        return {"ran": True, "reason": "no_candidates", "summary": summary, "results": []}
+
+    origin_email = _read_active_credential_email()
+    results = []
+    last_active = origin_email
+    logger.info(
+        f"[AG-REFRESH][START] origin={origin_email or 'none'} "
+        f"candidates={[c['email'] for c in candidates]} force={force}"
+    )
+
+    for item in candidates:
+        email = item["email"]
+        prev_exp = item.get("expiry_iso") or ""
+        try:
+            ok, msg = _switch_app_account(email, accounts_dir=accounts_dir)
+            if not ok:
+                logger.warning(f"[AG-REFRESH][SWITCH_FAIL] account={email} reason={msg}")
+                results.append({"email": email, "status": "switch_failed", "message": msg})
+                continue
+            last_active = email
+            refreshed, new_exp = _wait_for_fresh_credential(
+                email, previous_expiry_iso=prev_exp, timeout=wait_refresh_timeout
+            )
+            if refreshed:
+                b_ok, b_msg, _ = backup_current_app_account(accounts_dir=accounts_dir)
+                if b_ok:
+                    logger.info(
+                        f"[AG-REFRESH][OK] account={email} prev_expiry={prev_exp} new_expiry={new_exp} backup={b_msg}"
+                    )
+                else:
+                    logger.error(
+                        f"[AG-REFRESH][BACKUP_FAIL] account={email} new_expiry={new_exp} reason={b_msg}"
+                    )
+                results.append({
+                    "email": email,
+                    "status": "refreshed_and_backed_up" if b_ok else "refreshed_backup_failed",
+                    "new_expiry": new_exp,
+                    "message": b_msg,
+                })
+            else:
+                # 客户端启动后可能不会在 25s 内立刻重写 token.expiry；
+                # 只要系统凭据仍匹配目标邮箱且含 refresh_token，即视为切换有效并执行备份（补齐 credential-user-scope）。
+                live_email = _read_active_credential_email()
+                live_health = _inspect_credential_snapshot_health(_capture_app_credential_snapshot())
+                if live_email == email and live_health.get("has_refresh_token"):
+                    b_ok, b_msg, _ = backup_current_app_account(accounts_dir=accounts_dir)
+                    if b_ok:
+                        logger.info(
+                            f"[AG-REFRESH][OK_KEEP] account={email} expiry={prev_exp} "
+                            "note=客户端暂未触发expiry重写，但会话在线且含refresh_token，已更新备份"
+                        )
+                    else:
+                        logger.error(
+                            f"[AG-REFRESH][BACKUP_FAIL] account={email} reason={b_msg}"
+                        )
+                    results.append({
+                        "email": email,
+                        "status": "refreshed_and_backed_up" if b_ok else "refreshed_backup_failed",
+                        "new_expiry": prev_exp,
+                        "message": b_msg,
+                    })
+                else:
+                    logger.warning(
+                        f"[AG-REFRESH][NEED_LOGIN] account={email} live_email={live_email or 'none'} "
+                        f"has_refresh={live_health.get('has_refresh_token')} prev_expiry={prev_exp} "
+                        "reason=切换后会话无效或缺少refresh_token"
+                    )
+                    results.append({
+                        "email": email,
+                        "status": "needs_manual_login",
+                        "message": "切换后会话无效或缺少 refresh_token，请在客户端手动登录验证",
+                    })
+        except Exception as e:
+            logger.error(f"[AG-REFRESH][ERROR] account={email} err={e}")
+            results.append({"email": email, "status": "error", "message": str(e)})
+
+    # 尽力切回原始在线账户，避免影响第二天使用
+    if origin_email and last_active != origin_email:
+        try:
+            r_ok, r_msg = _switch_app_account(origin_email, accounts_dir=accounts_dir)
+            if r_ok:
+                logger.info(f"[AG-REFRESH][RESTORE_ORIGIN] account={origin_email} status=ok")
+            else:
+                logger.warning(f"[AG-REFRESH][RESTORE_ORIGIN_FAIL] account={origin_email} reason={r_msg}")
+        except Exception as e:
+            logger.warning(f"[AG-REFRESH][RESTORE_ORIGIN_FAIL] account={origin_email} err={e}")
+
+    ok_count = sum(1 for r in results if r["status"] == "refreshed_and_backed_up")
+    fail_count = len(results) - ok_count
+    summary = f"自动刷新完成：成功更新备份 {ok_count} 个，需关注/失败 {fail_count} 个"
+    cfg["last_run_date"] = datetime.now().strftime("%Y-%m-%d")
+    cfg["last_run_summary"] = summary
+    save_auto_refresh_config(cfg, accounts_dir)
+    logger.info(f"[AG-REFRESH][DONE] ok={ok_count} fail={fail_count} summary={summary}")
+    return {
+        "ran": True,
+        "origin_email": origin_email,
+        "summary": summary,
+        "results": results,
+    }
+
 
 

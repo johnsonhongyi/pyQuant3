@@ -85,6 +85,9 @@ a = Analysis(
         'sys_performance_analyzer'
     ],
     excludes=[
+        'tkinter',
+        '_tkinter',
+        'tcl',
         'a_trade_calendar',
         'db_utils',
         'JSONData',

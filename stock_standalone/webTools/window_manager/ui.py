@@ -3312,6 +3312,12 @@ class AntigravityAccountManagerDialog(QDialog):
         self.btn_backup_app.clicked.connect(self._backup_current_app_account)
         app_header.addWidget(self.btn_backup_app)
 
+        self.btn_auto_refresh_cfg = QPushButton("🌙 定时保鲜设置")
+        self.btn_auto_refresh_cfg.setStyleSheet("background-color: #4f46e5; color: white; padding: 4px 10px; font-size: 11px;")
+        self.btn_auto_refresh_cfg.setToolTip("配置夜间/凌晨定时切换账户刷新凭证与自动备份（可按账户勾选）")
+        self.btn_auto_refresh_cfg.clicked.connect(self._open_auto_refresh_dialog)
+        app_header.addWidget(self.btn_auto_refresh_cfg)
+
         tab_app_layout.addLayout(app_header)
 
         # 自适应开机自启并隐入右下角托盘开关条
@@ -4303,6 +4309,157 @@ class AntigravityAccountManagerDialog(QDialog):
             name="AG-ManualLaunchHide",
             daemon=True,
         ).start()
+
+    def _open_auto_refresh_dialog(self):
+        """打开 Antigravity 账户定时自动保鲜与自动备份设置弹窗。"""
+        from . import antigravity_manager
+        from PyQt6.QtWidgets import (
+            QDialog, QVBoxLayout, QHBoxLayout, QCheckBox, QLabel,
+            QSpinBox, QDoubleSpinBox, QPushButton, QGroupBox, QMessageBox,
+        )
+        cfg = antigravity_manager.get_auto_refresh_config()
+        local_emails = antigravity_manager._discover_local_app_profile_emails()
+        selected_set = set(cfg.get("accounts") or [])
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Antigravity 定时自动保鲜与自动备份设置")
+        dlg.setMinimumWidth(420)
+        dlg.setStyleSheet("QDialog { background-color: #0f172a; color: #e2e8f0; } QLabel, QCheckBox { color: #e2e8f0; }")
+        layout = QVBoxLayout(dlg)
+        layout.setSpacing(10)
+
+        chk_enabled = QCheckBox("启用定时自动刷新凭证并自动备份（默认开启）")
+        chk_enabled.setChecked(bool(cfg.get("enabled", True)))
+        layout.addWidget(chk_enabled)
+
+        time_row = QHBoxLayout()
+        time_row.addWidget(QLabel("执行时间："))
+        sp_hour = QSpinBox()
+        sp_hour.setRange(0, 23)
+        sp_hour.setValue(int(cfg.get("schedule_hour", 3)))
+        sp_hour.setSuffix(" 时")
+        sp_min = QSpinBox()
+        sp_min.setRange(0, 59)
+        sp_min.setValue(int(cfg.get("schedule_minute", 0)))
+        sp_min.setSuffix(" 分")
+        time_row.addWidget(sp_hour)
+        time_row.addWidget(sp_min)
+        time_row.addSpacing(12)
+        time_row.addWidget(QLabel("超期阈值："))
+        sp_days = QDoubleSpinBox()
+        sp_days.setRange(0.1, 30.0)
+        sp_days.setSingleStep(0.5)
+        sp_days.setDecimals(1)
+        sp_days.setValue(float(cfg.get("stale_days", 3.0)))
+        sp_days.setSuffix(" 天")
+        time_row.addWidget(sp_days)
+        time_row.addStretch(1)
+        layout.addLayout(time_row)
+
+        grp = QGroupBox("参与自动定期刷新的账户（默认全选）")
+        grp.setStyleSheet("QGroupBox { color: #94a3b8; border: 1px solid #334155; border-radius: 6px; margin-top: 6px; padding-top: 10px; }")
+        grp_layout = QVBoxLayout(grp)
+        acct_checks = {}
+        if not local_emails:
+            grp_layout.addWidget(QLabel("暂未发现已建档的 app_profiles 账户"))
+        else:
+            for em in local_emails:
+                cb = QCheckBox(em)
+                # 首次/空列表默认全部勾选，有保存配置时按配置回显
+                cb.setChecked((em in selected_set) if selected_set else True)
+                grp_layout.addWidget(cb)
+                acct_checks[em] = cb
+        layout.addWidget(grp)
+
+        last_summary = cfg.get("last_run_summary") or "暂无执行记录"
+        last_date = cfg.get("last_run_date") or "-"
+        lbl_last = QLabel(f"最近执行：{last_date} | {last_summary}")
+        lbl_last.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_last.setWordWrap(True)
+        layout.addWidget(lbl_last)
+
+        btn_row = QHBoxLayout()
+        btn_run_now = QPushButton("⚡ 立即执行一次保鲜")
+        btn_run_now.setStyleSheet("background-color: #0d9488; color: white; padding: 5px 12px;")
+        btn_save = QPushButton("💾 保存设置")
+        btn_save.setStyleSheet("background-color: #4f46e5; color: white; padding: 5px 14px;")
+        btn_cancel = QPushButton("取消")
+        btn_cancel.setStyleSheet("background-color: #334155; color: white; padding: 5px 12px;")
+        btn_row.addWidget(btn_run_now)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_save)
+        btn_row.addWidget(btn_cancel)
+        layout.addLayout(btn_row)
+
+        def _collect_and_save() -> dict:
+            new_cfg = {
+                "enabled": chk_enabled.isChecked(),
+                "schedule_hour": int(sp_hour.value()),
+                "schedule_minute": int(sp_min.value()),
+                "stale_days": float(sp_days.value()),
+                "accounts": [em for em, cb in acct_checks.items() if cb.isChecked()],
+                "last_run_date": cfg.get("last_run_date", ""),
+                "last_run_summary": cfg.get("last_run_summary", ""),
+            }
+            antigravity_manager.save_auto_refresh_config(new_cfg)
+            return new_cfg
+
+        def _on_save():
+            new_cfg = _collect_and_save()
+            msg = (
+                f"已保存 Antigravity 定时保鲜配置：{'启用' if new_cfg['enabled'] else '关闭'}，"
+                f"时间 {new_cfg['schedule_hour']:02d}:{new_cfg['schedule_minute']:02d}，"
+                f"阈值 {new_cfg['stale_days']:.1f} 天，账户数 {len(new_cfg['accounts'])}"
+            )
+            log_cb = getattr(self, "_log_callback", None)
+            if callable(log_cb):
+                log_cb(f"🌙 [Antigravity] {msg}")
+            QMessageBox.information(dlg, "保存成功", msg)
+            dlg.accept()
+
+        def _on_run_now():
+            import threading
+            from PyQt6.QtCore import QTimer
+            _collect_and_save()
+            btn_run_now.setEnabled(False)
+            btn_run_now.setText("⏳ 后台保鲜执行中...")
+            lbl_last.setText("正在后台异步执行账户保鲜，可随时保存或关闭窗口...")
+
+            def _bg_worker():
+                try:
+                    res = antigravity_manager.run_auto_refresh_cycle(force=True)
+                except Exception as e:
+                    res = {"summary": f"执行异常: {e}", "results": [], "origin_email": "-"}
+
+                def _on_done():
+                    summary = res.get("summary") or res.get("reason") or "执行完成"
+                    log_cb = getattr(self, "_log_callback", None)
+                    if callable(log_cb):
+                        log_cb(f"🌙 [Antigravity 自动保鲜] {summary}")
+                        for item in (res.get("results") or []):
+                            log_cb(
+                                f"   - {item.get('email')}: {item.get('status')} "
+                                f"{item.get('message') or ''}"
+                            )
+                    try:
+                        if dlg.isVisible():
+                            lbl_last.setText(f"最近执行：{res.get('origin_email') or '-'} | {summary}")
+                            btn_run_now.setEnabled(True)
+                            btn_run_now.setText("⚡ 立即执行一次保鲜")
+                            QMessageBox.information(dlg, "保鲜执行结果", summary)
+                        else:
+                            QMessageBox.information(self, "保鲜执行结果", summary)
+                    except Exception:
+                        pass
+
+                QTimer.singleShot(0, self, _on_done)
+
+            threading.Thread(target=_bg_worker, name="AntigravityManualRefresh", daemon=True).start()
+
+        btn_save.clicked.connect(_on_save)
+        btn_run_now.clicked.connect(_on_run_now)
+        btn_cancel.clicked.connect(dlg.reject)
+        dlg.exec()
 
     def _backup_current_app_account(self):
         """仅备份 Antigravity 客户端；后台线程执行，不阻塞 UI 主线程。"""
@@ -6178,6 +6335,57 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
             self.log("🌡 路由器监控后台守护已就绪启动。")
         except Exception as e:
             logger.error(f"启动路由器监控后台守护失败: {e}", exc_info=True)
+        self._schedule_antigravity_auto_refresh()
+
+    def _schedule_antigravity_auto_refresh(self):
+        """零轮询单次定时器调度：启动时按设定时间只设一次唤醒，绝不每分钟空转。"""
+        try:
+            from . import antigravity_manager
+            from PyQt6.QtCore import QTimer
+            if getattr(self, "_ag_refresh_timer", None) is not None:
+                try:
+                    self._ag_refresh_timer.stop()
+                except Exception:
+                    pass
+            cfg = antigravity_manager.get_auto_refresh_config()
+            delay_sec = antigravity_manager.seconds_until_next_auto_refresh(cfg)
+            if delay_sec < 0:
+                self.log("🌙 [Antigravity 保鲜调度] 自动保鲜已关闭，未设置定时唤醒。")
+                return
+            if getattr(self, "_ag_refresh_timer", None) is None:
+                self._ag_refresh_timer = QTimer(self)
+                self._ag_refresh_timer.setSingleShot(True)
+                self._ag_refresh_timer.timeout.connect(self._on_antigravity_auto_refresh_due)
+            delay_ms = int(min(delay_sec * 1000.0, 2147000000.0))
+            self._ag_refresh_timer.start(delay_ms)
+            self.log(
+                f"🌙 [Antigravity 保鲜调度] 已设定单次唤醒（零轮询），将于 "
+                f"{cfg.get('schedule_hour', 3):02d}:{cfg.get('schedule_minute', 0):02d} "
+                f"（约 {delay_sec / 3600.0:.2f} 小时后）检测并执行超期账户保鲜。"
+            )
+        except Exception as e:
+            logger.error(f"设定 Antigravity 自动保鲜单次唤醒失败: {e}", exc_info=True)
+
+    def _on_antigravity_auto_refresh_due(self):
+        """到点唤醒后在后台线程执行一次保鲜，完成后自动重设下一次单次唤醒。"""
+        import threading
+
+        def _worker():
+            try:
+                from . import antigravity_manager
+                res = antigravity_manager.run_auto_refresh_cycle(force=False)
+                summary = res.get("summary") or res.get("reason") or "完成"
+                self.log(f"🌙 [Antigravity 定时保鲜] {summary}")
+            except Exception as e:
+                self.log(f"⚠️ [Antigravity 定时保鲜] 执行异常: {e}")
+            finally:
+                try:
+                    from PyQt6.QtCore import QTimer
+                    QTimer.singleShot(1000, self._schedule_antigravity_auto_refresh)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_worker, name="AntigravityAutoRefreshOneShot", daemon=True).start()
 
     def _on_router_overheat_alarm(self, alarm_info: dict):
         """当路由器连续超温时触发置顶告警弹窗"""
@@ -6796,11 +7004,19 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
                     email = acc["email"]
                     name = acc["name"]
                     masked_email = acc.get("masked_email") or antigravity_manager.mask_email(email)
-                    is_curr = acc["is_current"]
-                    prefix = "✔️ " if is_curr else "     "
-                    label = f"{prefix}{name} <{masked_email}>"
+                    is_app = bool(acc.get("is_app_active", False))
+                    is_ide = bool(acc.get("is_ide_active", False))
+                    if is_app and is_ide:
+                        prefix, role_tag = "✔️ ", " [App+IDE]"
+                    elif is_app:
+                        prefix, role_tag = "✔️ ", " [App]"
+                    elif is_ide:
+                        prefix, role_tag = "💻 ", " [IDE]"
+                    else:
+                        prefix, role_tag = "     ", ""
+                    label = f"{prefix}{name} <{masked_email}>{role_tag}"
                     act = self.ag_sub_menu.addAction(label)
-                    if is_curr:
+                    if is_app:
                         f = act.font()
                         f.setBold(True)
                         act.setFont(f)
@@ -6865,8 +7081,8 @@ class WindowPosManagerUI(QMainWindow, WindowMixin):
 
             worker = AccountSwitchWorker(
                 email=target_email,
-                sync_target="both",
-                auto_sync=True,
+                sync_target="app",
+                auto_sync=False,
                 parent=self,
             )
             self._tray_ag_switch_worker = worker

@@ -2064,6 +2064,38 @@ class PowerPlanWorker(QThread):
         if cur != want and self._set_active(want):
             self._emit_runtime_state(target, want, "switch", self._last_rule_name)
             switched = target
+            # 拯救者等机型在编译守卫切换 Fn+Q/电源计划时可能触发硬件 OSD 误亮屏；
+            # 若键鼠确实空闲（>= 30s），延迟 1.5s 自动复关显示器背光。
+            if self._build_guard_active and target == "normal":
+                def _re_blank_if_idle():
+                    try:
+                        time.sleep(1.5)
+                        if os.name != "nt":
+                            return
+                        import ctypes
+
+                        class _LASTINPUTINFO(ctypes.Structure):
+                            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+                        lii = _LASTINPUTINFO()
+                        lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+                        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+                            tick = ctypes.windll.kernel32.GetTickCount()
+                            idle_sec = ((tick - lii.dwTime) & 0xFFFFFFFF) / 1000.0
+                            if idle_sec >= 30.0:
+                                from .display_eco_controller import turn_off_monitor
+                                if turn_off_monitor():
+                                    self._emit_status_safe(
+                                        f"🌑 [编译守卫] 检测到键鼠空闲 ({int(idle_sec)}s)，已自动复关屏幕背光防 Fn+Q 误亮屏"
+                                    )
+                    except Exception:
+                        pass
+
+                threading.Thread(
+                    target=_re_blank_if_idle,
+                    name="BuildGuardReBlankScreen",
+                    daemon=True,
+                ).start()
         else:
             self._emit_runtime_state(target, cur, "steady", self._last_rule_name)
 
@@ -2118,6 +2150,7 @@ class PowerPlanWorker(QThread):
                 self._eco_attempted_in_low = False
                 if (
                     not self._build_guard_active
+                    and not str(self._last_rule_name or "").startswith("编译打包防降频")
                     and bool(cfg.get("display_eco_auto_restore", True))
                     and self._display_eco.is_auto_switched_to_internal()
                     and not self._display_eco.is_in_switch_grace(now_mono)

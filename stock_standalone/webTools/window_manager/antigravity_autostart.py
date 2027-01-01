@@ -271,21 +271,61 @@ def _default_show_window(hwnd: int, cmd: int) -> bool:
         return False
 
 
-def _default_launch_minimized(exe_path: str) -> bool:
-    """使用 SW_SHOWMINNOACTIVE 后台拉起 Antigravity.exe，避免启动时弹大窗抢焦点。"""
+def _has_agy_powertools_installed() -> bool:
+    """探测本机是否安装了 Agy Powertools 插件（需要 --remote-debugging-port=0 才能随客户端加载）。"""
+    try:
+        plugin_dir = Path.home() / ".gemini" / "config" / "plugins" / "agy-powertools"
+        return plugin_dir.is_dir()
+    except Exception:
+        return False
+
+
+def resolve_antigravity_launch_args(
+    exe_path: str = "",
+    *,
+    extra_args: Optional[Iterable[str]] = None,
+    has_powertools_fn: Optional[Callable[[], bool]] = None,
+) -> List[str]:
+    """自适应构建 Antigravity 启动参数：
+    - 保留显式传入的 extra_args；
+    - 检测到本机安装了 Agy Powertools 且未指定 --remote-debugging-port 时，
+      自动补齐 --remote-debugging-port=0，避免启动后弹窗提示重启。
+    """
+    args: List[str] = []
+    if extra_args:
+        for item in extra_args:
+            s = str(item or "").strip()
+            if s:
+                args.append(s)
+
+    has_debug_port = any(
+        a == "--remote-debugging-port" or a.startswith("--remote-debugging-port=")
+        for a in args
+    )
+    check_pt = has_powertools_fn or _has_agy_powertools_installed
+    if not has_debug_port and check_pt():
+        args.append("--remote-debugging-port=0")
+    return args
+
+
+def _default_launch_minimized(exe_path: str, extra_args: Optional[Iterable[str]] = None) -> bool:
+    """使用 SW_SHOWMINNOACTIVE 后台拉起 Antigravity.exe，并自适应补齐必要启动参数（如 --remote-debugging-port=0）。"""
     if os.name != "nt" or not exe_path:
         return False
     try:
+        launch_args = resolve_antigravity_launch_args(exe_path, extra_args=extra_args)
+        cmd = [exe_path, *launch_args]
         si = subprocess.STARTUPINFO()
         si.dwFlags |= STARTF_USESHOWWINDOW
         si.wShowWindow = SW_SHOWMINNOACTIVE
         subprocess.Popen(
-            [exe_path],
+            cmd,
             cwd=os.path.dirname(exe_path) or None,
             startupinfo=si,
             creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
             close_fds=True,
         )
+        logger.info(f"[AG-AutoStart] 启动命令: {cmd}")
         return True
     except Exception as exc:
         logger.warning(f"[AG-AutoStart] 启动 Antigravity 失败: {exc}")
