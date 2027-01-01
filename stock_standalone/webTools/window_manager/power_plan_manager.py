@@ -2084,10 +2084,11 @@ class PowerPlanWorker(QThread):
                         else not in_rdp_active
                     )
                     already_switched = self._display_eco.is_auto_switched_to_internal()
+                    # 仅内屏态与双屏态共用同一套检测释放流程：不再因 auto_switched_to_internal 标记
+                    # （可能残留自上次会话/升级重启前）而整体跳过；每个低功耗周期仅尝试一次由 _eco_attempted_in_low 保证。
                     should_enter = (
                         (not in_rdp_active)
                         and (not self._eco_attempted_in_low)
-                        and (not (is_local and already_switched))
                     )
                     if ((now_mono - self._low_since_mono) >= delay_sec
                             and should_enter

@@ -171,9 +171,10 @@ def test_controller_single_screen_skips_auto_switch():
     with tempfile.TemporaryDirectory() as td:
         ctrl, events, _, _ = _make_controller(td, query_topology_fn=lambda: {"active_count": 1, "has_external_connected": False})
         ok, msg = ctrl.enter_internal_eco({}, manual=False)
-        assert ok is False
-        assert "单屏" in msg
-        assert events == []
+        # 仅内屏态与双屏切内屏后的流程一致：直接检测独显，已 D3 则成功返回且不切换拓扑
+        assert ok is True
+        assert "D3" in msg
+        assert ("switch", "internal") not in events
 
 
 def test_controller_layer1_reaches_d3_without_calling_nvidia_smi():
@@ -207,6 +208,12 @@ def test_controller_layer2_and_layer3_escalation():
     # 勾选 Layer 3 且仍停 D0 时触发 WDDM 软复位
     with tempfile.TemporaryDirectory() as td:
         states = iter([
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D0", "sleeping": False},
+            # ResetDGPU 前 30s 自然等待（每 6s 一次，共 5 次）仍为 D0
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D0", "sleeping": False},
             {"available": True, "state": "D0", "sleeping": False},
             {"available": True, "state": "D0", "sleeping": False},
             {"available": True, "state": "D3", "sleeping": True},
@@ -502,6 +509,12 @@ def test_layer3_polls_until_d3_and_logs_success():
         states = iter([
             {"available": True, "state": "D0", "sleeping": False},  # Layer 1 后
             {"available": True, "state": "D0", "sleeping": False},  # Layer 2 后
+            # ResetDGPU 前 30s 自然等待（每 6s 一次，共 5 次）仍为 D0
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D0", "sleeping": False},
             {"available": True, "state": "D0", "sleeping": False},  # Layer 3 第 1 次 (6s)
             {"available": True, "state": "D0", "sleeping": False},  # Layer 3 第 2 次 (8s)
             {"available": True, "state": "D3", "sleeping": True},   # Layer 3 第 3 次 (10s)
@@ -844,7 +857,7 @@ def test_layer3_polls_up_to_60s_and_catches_late_d3():
             calls["n"] += 1
             # 前期（含 16s 之后）仍为 D0，直到 ~45s 后驱动收尾才进入 D3
             elapsed_after_reset = sum(slept[2:]) if len(slept) > 2 else 0.0
-            st = "D3" if elapsed_after_reset >= 45.0 else "D0"
+            st = "D3" if elapsed_after_reset >= 75.0 else "D0"  # 含 ResetDGPU 前 30s 自然等待
             return {"available": True, "state": st, "sleeping": st == "D3"}
 
         ctrl, events, logs, sp = _make_controller(
@@ -1257,6 +1270,12 @@ def test_post_reset_dgpu_triggers_delayed_silent_dwm_refresh():
         sp = Path(td) / "eco_state.json"
         events = []
         states = iter([
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D0", "sleeping": False},
+            # ResetDGPU 前 30s 自然等待（每 6s 一次，共 5 次）仍为 D0
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D0", "sleeping": False},
+            {"available": True, "state": "D0", "sleeping": False},
             {"available": True, "state": "D0", "sleeping": False},
             {"available": True, "state": "D0", "sleeping": False},
             {"available": True, "state": "D3", "sleeping": True},

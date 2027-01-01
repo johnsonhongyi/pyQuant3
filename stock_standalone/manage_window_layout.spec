@@ -1,6 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
 import glob
+import a_trade_calendar
+
+_trade_cal_csv = os.path.join(os.path.dirname(a_trade_calendar.__file__), "a_trade_calendar.csv")
 
 block_cipher = None
 
@@ -20,6 +23,7 @@ a = Analysis(
     binaries=[],
     datas=[
         ("MonitorTK.ico", "."),
+        (_trade_cal_csv, "a_trade_calendar"),
         ("webTools/window_manager/window_layout_config.json", "webTools/window_manager"),
         # AI 对话只读证据限额：冻结包无源码目录，必须显式随包携带，
         # 否则 EvidenceLimits 只能退回 DEFAULTS，现场改 ini 不生效。

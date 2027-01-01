@@ -2171,7 +2171,28 @@ class DisplayEcoController:
                         prefix_label="双屏节能/RDP归位",
                         action_verb="已切回控制台并执行释放",
                     )
-                return False, "当前已为单屏状态，无需自动切换"
+                # 已是仅内屏（无需切换拓扑）：与双屏切内屏后的流程一致，直接检测独显状态并按需释放
+                self._last_switch_mono = now_mono
+                state = DisplayEcoStateStore.load(path=self._state_path)
+                dgpu = self._get_dgpu_state()
+                dgpu_state = str(dgpu.get("state", "unknown"))
+                state["last_dgpu_state"] = dgpu_state
+                state["last_dgpu_checked_at"] = time.time()
+                if dgpu_state == "D3":
+                    state["last_dgpu_holders"] = []
+                    DisplayEcoStateStore.save(state, path=self._state_path)
+                    self._log("✅ [双屏节能/仅内屏] RTX 独显已处于 D3（0W 休眠）")
+                    self._maybe_turn_off_monitor(cfg, manual=False)
+                    return True, "仅内屏态独显已处于 D3 休眠"
+                state["last_action"] = "internal_only_release"
+                self._log(f"🔎 [双屏节能/仅内屏] 当前已为单屏，独显处于 {dgpu_state}，进入检测释放流程")
+                return self._escalate_dgpu_release(
+                    cfg,
+                    state,
+                    manual=False,
+                    prefix_label="双屏节能/仅内屏",
+                    action_verb="已处于仅内屏",
+                )
 
             saved_file = ""
             saved_layout_scheme = ""

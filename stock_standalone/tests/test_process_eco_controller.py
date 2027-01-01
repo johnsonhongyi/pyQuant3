@@ -240,12 +240,12 @@ def test_power_plan_worker_process_eco_auto_enter_and_restore():
             def tracked_count(self):
                 return 3 if self.active else 0
 
-            def enter_eco_mode(self, exclude_names=None):
+            def enter_eco_mode(self, exclude_names=None, use_builtin_excludes=True):
                 self.active = True
                 events.append(("enter", exclude_names))
                 return {"active": True, "added": 3, "total": 3}
 
-            def sweep_new_processes(self, exclude_names=None):
+            def sweep_new_processes(self, exclude_names=None, use_builtin_excludes=True):
                 events.append(("sweep", exclude_names))
                 return {"active": True, "added": 0, "total": 3}
 
@@ -352,10 +352,10 @@ def test_detect_active_build_process_and_power_worker_guard():
     class _FakeProcEco:
         def __init__(self): self.active = False
         def is_active(self): return self.active
-        def enter_eco_mode(self, exclude_names=None):
+        def enter_eco_mode(self, exclude_names=None, use_builtin_excludes=True):
             self.active = True
             eco_events.append("enter")
-        def sweep_new_processes(self, exclude_names=None):
+        def sweep_new_processes(self, exclude_names=None, use_builtin_excludes=True):
             eco_events.append("sweep")
         def restore_all(self, reason="wake"):
             self.active = False

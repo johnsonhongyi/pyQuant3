@@ -11,6 +11,7 @@
 """
 import datetime
 import json
+import logging
 import os
 import socket
 import sys
@@ -125,6 +126,55 @@ def _format_hhmm(h: int, m: int) -> str:
     return f"{max(0, min(23, int(h))):02d}:{max(0, min(59, int(m))):02d}"
 
 
+_TRADE_CSV_CACHE: Dict[str, Any] = {"days": None, "path": ""}
+
+
+def _trade_calendar_csv_candidates() -> List[Path]:
+    cands: List[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cands.append(Path(meipass) / "a_trade_calendar" / "a_trade_calendar.csv")
+    try:
+        cands.append(Path(sys.executable).resolve().parent / "a_trade_calendar" / "a_trade_calendar.csv")
+    except Exception:
+        pass
+    try:
+        import importlib.util as _ilu
+        spec = _ilu.find_spec("a_trade_calendar")
+        for loc in (getattr(spec, "submodule_search_locations", None) or []):
+            cands.append(Path(loc) / "a_trade_calendar.csv")
+    except Exception:
+        pass
+    return cands
+
+
+def _trade_day_from_csv(iso: str) -> Optional[bool]:
+    """不依赖 pandas：读取 a_trade_calendar.csv（列 dt）判断是否交易日；读取失败返回 None。"""
+    log = logging.getLogger(__name__)
+    with _LOCK:
+        days = _TRADE_CSV_CACHE["days"]
+    if days is None:
+        for p in _trade_calendar_csv_candidates():
+            try:
+                if not p.is_file():
+                    continue
+                with open(p, "r", encoding="utf-8-sig") as fh:
+                    loaded = {ln.strip() for ln in fh.read().splitlines()[1:] if ln.strip()}
+                if loaded:
+                    days = loaded
+                    with _LOCK:
+                        _TRADE_CSV_CACHE["days"] = loaded
+                        _TRADE_CSV_CACHE["path"] = str(p)
+                    log.warning("[trade_day] 已从 CSV 载入交易日历 %d 天 (%s ~ %s): %s",
+                                len(loaded), min(loaded), max(loaded), p)
+                    break
+            except Exception as exc:
+                log.warning("[trade_day] 读取 %s 失败: %r", p, exc)
+        if days is None:
+            return None
+    return iso in days
+
+
 def default_is_trade_day(d: datetime.date) -> Optional[bool]:
     """查询项目 A 股交易日历（按日缓存 1 条结果）；不可用时返回 None。"""
     iso = d.isoformat()
@@ -132,13 +182,20 @@ def default_is_trade_day(d: datetime.date) -> Optional[bool]:
         if _TRADE_DAY_CACHE["date"] == iso:
             return _TRADE_DAY_CACHE["result"]
     res: Optional[bool] = None
+    _log = logging.getLogger(__name__)
     try:
         from JohnsonUtil import commonTips as cct
         fn = getattr(cct, "get_day_istrade_date", None)
         if callable(fn):
             res = bool(fn(iso))
-    except Exception:
+    except Exception as exc:
+        _log.warning("[trade_day] cct.get_day_istrade_date(%s) failed: %r", iso, exc)
         res = None
+    if res is None:
+        # 轻量打包（manage_window_layout 剔除了 pandas）时 a_trade_calendar 包本身无法导入，
+        # 直接用标准库读取随包携带的 a_trade_calendar.csv（覆盖至 2099 年），不依赖 pandas。
+        res = _trade_day_from_csv(iso)
+    _log.warning("[trade_day] resolved %s -> %r", iso, res)
     with _LOCK:
         _TRADE_DAY_CACHE["date"] = iso
         _TRADE_DAY_CACHE["result"] = res
