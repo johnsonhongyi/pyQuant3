@@ -912,6 +912,42 @@ class PerformanceAndSkipOccupantsTests(unittest.TestCase):
                 compare_inventories(inv1, inv2)
             self.assertIn("tool.exe 的 mode 不一致", str(ctx.exception))
 
+    def test_probe_dir_fails_fast_on_permission_error(self):
+        """无权限父目录（如未提权的 Program Files）应立即报错提示管理员运行，避免 tempfile 死循环"""
+        with mock.patch.object(
+            migrator_core.os, "mkdir", side_effect=PermissionError(5, "拒绝访问")
+        ) as mkdir_mock:
+            with self.assertRaises(MigrationError) as ctx:
+                migrator_core._probe_junction(r"C:\Program Files (x86)")
+        self.assertEqual(mkdir_mock.call_count, 1)
+        self.assertIn("管理员", str(ctx.exception))
+
+    def test_app_file_logging_and_stage_dedup(self):
+        """日志应落盘为 UTF-8，且同一阶段连续进度只记录一次"""
+        with tempfile.TemporaryDirectory() as temp:
+            instance = migrator_app.DirectoryMigratorApp.__new__(
+                migrator_app.DirectoryMigratorApp
+            )
+            instance.log_path = str(Path(temp) / "migrator_test.log")
+            instance._log_file_lock = migrator_app.threading.Lock()
+            instance._last_logged_stage = None
+            instance.status_var = mock.Mock()
+            instance.progress = mock.MagicMock()
+            instance.progress.__getitem__.side_effect = lambda k: "indeterminate" if k == "mode" else 0
+            instance.quick_verify_var = mock.Mock()
+            instance.quick_verify_var.get.return_value = True
+            instance.log = mock.MagicMock()
+
+            instance._handle_progress({"stage": "scan", "current": 1, "path": "a.bin"})
+            instance._handle_progress({"stage": "scan", "current": 2, "path": "b.bin"})
+            instance._handle_progress({"stage": "check_env", "path": "C:\\test"})
+            instance._append_log("失败：模拟错误")
+
+            content = Path(instance.log_path).read_text(encoding="utf-8")
+            self.assertEqual(content.count("[阶段] 扫描目录与元数据"), 1)
+            self.assertIn("[阶段] 检查卷格式、空间与联接权限：C:\\test", content)
+            self.assertIn("失败：模拟错误", content)
+
 
 if __name__ == "__main__":
     unittest.main()

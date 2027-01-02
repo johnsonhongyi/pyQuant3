@@ -1273,18 +1273,51 @@ def _set_copyable_attributes(source_path, destination_path):
         return
 
 
+def _make_probe_dir(parent, prefix):
+    """Create a temporary probe directory without tempfile's Win32 EACCES hang.
+
+    On Windows with Python 3.9, tempfile.mkdtemp() treats PermissionError from
+    os.mkdir() as retryable and loops up to TMP_MAX (2^31-1) times on protected
+    directories such as C:\\Program Files (x86).
+    """
+    for _ in range(16):
+        candidate = os.path.join(parent, "{}{}".format(prefix, uuid.uuid4().hex[:12]))
+        try:
+            os.mkdir(candidate)
+            return candidate
+        except FileExistsError:
+            continue
+        except PermissionError as exc:
+            raise MigrationError(
+                "没有权限在目录 {} 下创建临时探测目录（{}）。"
+                "如果是 C:\\Program Files (x86) 等受保护目录，请以管理员身份重新运行迁移工具。".format(
+                    parent, exc
+                )
+            )
+        except OSError as exc:
+            raise MigrationError(
+                "无法在目录 {} 下创建临时探测目录：{}".format(parent, exc)
+            )
+    raise MigrationError("无法在目录 {} 下生成唯一的临时探测目录。".format(parent))
+
+
 def _probe_symlink(parent):
-    with tempfile.TemporaryDirectory(prefix=".link-probe-", dir=parent) as temp:
+    temp = _make_probe_dir(parent, ".link-probe-")
+    try:
         target = os.path.join(temp, "target")
         link = os.path.join(temp, "link")
         os.mkdir(target)
         os.symlink(target, link, target_is_directory=True)
         if not os.path.isdir(link):
             raise MigrationError("当前权限无法创建目录符号链接。")
+    finally:
+        if os.path.lexists(temp):
+            _remove_path_no_follow(temp)
 
 
 def _probe_junction(parent):
-    with tempfile.TemporaryDirectory(prefix=".junction-probe-", dir=parent) as temp:
+    temp = _make_probe_dir(parent, ".junction-probe-")
+    try:
         target = os.path.join(temp, "target")
         link = os.path.join(temp, "link")
         os.mkdir(target)
@@ -1292,6 +1325,9 @@ def _probe_junction(parent):
         if not os.path.isdir(link):
             raise MigrationError("当前权限无法创建 NTFS 目录联接。")
         os.rmdir(link)
+    finally:
+        if os.path.lexists(temp):
+            _remove_path_no_follow(temp)
 
 
 def _check_volume_and_space(source, destination, required_bytes):
@@ -1414,6 +1450,7 @@ def migrate_directory(source, destination, confirm_apps_closed=False,
                     format_source_occupants(occupants)
                 )
             )
+        _emit(progress, "check_env", path=source)
         _check_volume_and_space(source, destination, 0)
     if junction_factory is None:
         junction_factory = _create_junction

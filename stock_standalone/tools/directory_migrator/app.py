@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
 """Tkinter UI for the standalone Windows directory migrator."""
 
+import ctypes
 import os
 import queue
+import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
+import traceback
+from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 from migrator_core import (
@@ -40,10 +45,68 @@ class DirectoryMigratorApp:
         self.cancel_button = None
         self.progress = None
         self.log = None
+        self._last_logged_stage = None
+        self._log_file_lock = threading.Lock()
+        self.log_path = self._init_log_path()
 
         self._build_ui()
+        self._write_log_file(
+            "=== 工具启动（管理员权限={}，日志={}）===".format(
+                self._is_admin(), self.log_path
+            )
+        )
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._poll_events)
+
+    def _is_admin(self):
+        if os.name != "nt":
+            return False
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+
+    def _init_log_path(self):
+        if getattr(sys, "frozen", False):
+            base_dir = os.path.dirname(os.path.abspath(sys.executable))
+        else:
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+        date_tag = datetime.now().strftime("%Y%m%d")
+        candidates = [
+            os.path.join(base_dir, "logs"),
+            os.path.join(tempfile.gettempdir(), "directory_migrator_logs"),
+        ]
+        for log_dir in candidates:
+            try:
+                os.makedirs(log_dir, exist_ok=True)
+                path = os.path.join(log_dir, "migrator_{}.log".format(date_tag))
+                with open(path, "a", encoding="utf-8"):
+                    pass
+                return path
+            except OSError:
+                continue
+        return ""
+
+    def _write_log_file(self, text):
+        log_path = getattr(self, "log_path", "")
+        if not log_path:
+            return
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        lines = str(text).splitlines() or [""]
+        payload = "".join("[{}] {}\n".format(stamp, line) for line in lines)
+        lock = getattr(self, "_log_file_lock", None)
+        try:
+            if lock is not None:
+                with lock:
+                    with open(log_path, "a", encoding="utf-8") as stream:
+                        stream.write(payload)
+                        stream.flush()
+            else:
+                with open(log_path, "a", encoding="utf-8") as stream:
+                    stream.write(payload)
+                    stream.flush()
+        except OSError:
+            pass
 
     def _build_ui(self):
         frame = ttk.Frame(self.root, padding=16)
@@ -122,6 +185,9 @@ class DirectoryMigratorApp:
             buttons, text="取消（切换前有效）", command=self._cancel, state="disabled"
         )
         self.cancel_button.pack(side="left", padx=(8, 0))
+        ttk.Button(
+            buttons, text="查看日志", command=self._open_log_viewer
+        ).pack(side="right")
 
         self.progress = ttk.Progressbar(frame, mode="indeterminate")
         self.progress.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(2, 4))
@@ -264,6 +330,7 @@ class DirectoryMigratorApp:
             return
         self.busy = True
         self.active_kind = kind
+        self._last_logged_stage = None
         self.cancel_event.clear()
         self.preflight_button.configure(state="disabled")
         self.migrate_button.configure(state="disabled")
@@ -299,7 +366,11 @@ class DirectoryMigratorApp:
             except MigrationCancelled as exc:
                 self.events.put({"type": "cancelled", "message": str(exc)})
             except Exception as exc:
-                self.events.put({"type": "error", "message": str(exc)})
+                self.events.put({
+                    "type": "error",
+                    "message": str(exc),
+                    "traceback": traceback.format_exc(),
+                })
             finally:
                 self.events.put({"type": "finished"})
 
@@ -356,6 +427,8 @@ class DirectoryMigratorApp:
             if elapsed is not None:
                 self._append_log("总耗时：{:.2f} 秒。".format(elapsed))
         elif kind == "error":
+            if event.get("traceback"):
+                self._write_log_file(event["traceback"].rstrip())
             self._append_log("失败：{}".format(event["message"]))
             self.status_var.set("操作未完成，请查看检测结果。")
             messagebox.showerror("操作未完成", event["message"], parent=self.root)
@@ -379,6 +452,7 @@ class DirectoryMigratorApp:
         quick_mode = getattr(self, "quick_verify_var", None) and self.quick_verify_var.get()
         labels = {
             "check_occupants": "检测源目录占用进程",
+            "check_env": "检查卷格式、空间与联接权限",
             "scan_source": "扫描源目录",
             "scan": "扫描目录与元数据" if quick_mode else "扫描并计算 SHA-256",
             "hash": "读取文件计算哈希",
@@ -408,7 +482,11 @@ class DirectoryMigratorApp:
                 label = "{}（{}/{}，{}%）".format(
                     label, event["current"], event["total"], percent
                 )
-            self.status_var.set("{}{}".format(label, "：{}".format(path) if path else "…"))
+            status_text = "{}{}".format(label, "：{}".format(path) if path else "…")
+            self.status_var.set(status_text)
+            if stage and stage != getattr(self, "_last_logged_stage", None):
+                self._last_logged_stage = stage
+                self._write_log_file("[阶段] {}".format(status_text))
         if stage in (
             "scan_source", "scan", "hash", "verify_copy",
             "verify_source_unchanged", "verify_destination", "verify_final",
@@ -550,10 +628,67 @@ class DirectoryMigratorApp:
             )
 
     def _append_log(self, text):
+        self._write_log_file(text)
         self.log.configure(state="normal")
         self.log.insert("end", text + "\n")
         self.log.see("end")
         self.log.configure(state="disabled")
+
+    def _open_log_viewer(self):
+        if not self.log_path or not os.path.exists(self.log_path):
+            messagebox.showinfo("查看日志", "当前尚未生成日志文件。", parent=self.root)
+            return
+        win = tk.Toplevel(self.root)
+        win.title("迁移工具日志 - {}".format(os.path.basename(self.log_path)))
+        win.geometry("860x560")
+        win.minsize(640, 400)
+
+        top = ttk.Frame(win, padding=(12, 10, 12, 6))
+        top.pack(fill="x")
+        ttk.Label(top, text="日志文件：{}".format(self.log_path)).pack(
+            side="left", fill="x", expand=True
+        )
+
+        body = ttk.Frame(win, padding=(12, 0, 12, 12))
+        body.pack(fill="both", expand=True)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+
+        text_widget = tk.Text(body, wrap="none", state="disabled")
+        text_widget.grid(row=0, column=0, sticky="nsew")
+        vbar = ttk.Scrollbar(body, orient="vertical", command=text_widget.yview)
+        vbar.grid(row=0, column=1, sticky="ns")
+        hbar = ttk.Scrollbar(body, orient="horizontal", command=text_widget.xview)
+        hbar.grid(row=1, column=0, sticky="ew")
+        text_widget.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
+
+        def reload_log():
+            try:
+                with open(self.log_path, "r", encoding="utf-8", errors="replace") as stream:
+                    content = stream.read()
+            except OSError as exc:
+                content = "无法读取日志文件：{}\n".format(exc)
+            text_widget.configure(state="normal")
+            text_widget.delete("1.0", "end")
+            text_widget.insert("end", content or "（日志为空）\n")
+            text_widget.see("end")
+            text_widget.configure(state="disabled")
+
+        def open_log_dir():
+            log_dir = os.path.dirname(self.log_path)
+            if os.name == "nt":
+                try:
+                    os.startfile(log_dir)
+                except OSError as exc:
+                    messagebox.showerror("打开失败", str(exc), parent=win)
+            else:
+                messagebox.showinfo("日志目录", log_dir, parent=win)
+
+        ttk.Button(top, text="刷新", command=reload_log).pack(side="right", padx=(6, 0))
+        ttk.Button(top, text="打开日志目录", command=open_log_dir).pack(side="right", padx=(6, 0))
+        ttk.Button(top, text="关闭", command=win.destroy).pack(side="right", padx=(6, 0))
+
+        reload_log()
 
     def _on_close(self):
         if self.busy:
