@@ -67,6 +67,7 @@ echo.
 echo   [扩展模块与完整打包]
 echo     [7] manage    - 窗口管理器 (instock-pyinstall-manage-exe.cmd)
 echo     [8] all+      - 完整全量打包 【TK + ATS + POP + MULTI + MANAGE】
+echo     [10] migrator - Windows 目录迁移工具 (tools\directory_migrator\build.bat)
 echo.
 echo   [部署工具]
 echo     [9] deploy    - 一键部署最新产物到生产环境 (!DEPLOY_DIR!)
@@ -131,6 +132,11 @@ for %%A in (!NORMALIZED_ARGS!) do (
     if /i "!ARG!"=="8" set "RUN_LIST=!RUN_LIST! tk ats pop multi manage"
     if /i "!ARG!"=="all+" set "RUN_LIST=!RUN_LIST! tk ats pop multi manage"
     if /i "!ARG!"=="full" set "RUN_LIST=!RUN_LIST! tk ats pop multi manage"
+
+    if /i "!ARG!"=="10" set "RUN_LIST=!RUN_LIST! migrator"
+    if /i "!ARG!"=="migrator" set "RUN_LIST=!RUN_LIST! migrator"
+    if /i "!ARG!"=="migrate" set "RUN_LIST=!RUN_LIST! migrator"
+    if /i "!ARG!"=="dir" set "RUN_LIST=!RUN_LIST! migrator"
 )
 
 if "!RUN_LIST!"=="" (
@@ -300,6 +306,7 @@ goto :eof
 :EXECUTE_MODULE
 set /A "CURRENT_INDEX+=1"
 set "MOD=%~1"
+set "MOD_OUTPUT_EXE="
 
 :: 映射具体信息
 if "!MOD!"=="tk" (
@@ -326,6 +333,12 @@ if "!MOD!"=="manage" (
     set "TARGET_SCRIPT=!CMD_BASE_DIR!\instock-pyinstall-manage-exe.cmd"
     set "MOD_TITLE=窗口布局管理器"
     set "TARGET_EXE=manage_window_layout.exe"
+)
+if "!MOD!"=="migrator" (
+    set "TARGET_SCRIPT=%ROOT_DIR%\tools\directory_migrator\build.bat"
+    set "MOD_TITLE=Windows 目录迁移工具"
+    set "TARGET_EXE=WindowsDirectoryMigrator.exe"
+    set "MOD_OUTPUT_EXE=%ROOT_DIR%\tools\directory_migrator\dist\WindowsDirectoryMigrator.exe"
 )
 
 set "EXE_PATH=!DIST_DIR!\!TARGET_EXE!"
@@ -367,6 +380,21 @@ if "!DRY_RUN!"=="1" (
 :: 真实打包: 调用原批处理，利用 < nul 安全绕过子脚本末尾的 pause，绝不阻塞！
 call "!TARGET_SCRIPT!" < nul
 set "TASK_EXIT_CODE=!ERRORLEVEL!"
+if "!TASK_EXIT_CODE!"=="0" if not "!MOD_OUTPUT_EXE!"=="" (
+    if exist "!MOD_OUTPUT_EXE!" (
+        if not exist "!DIST_DIR!" mkdir "!DIST_DIR!"
+        copy /y "!MOD_OUTPUT_EXE!" "!EXE_PATH!" >nul
+        if errorlevel 1 (
+            echo [错误] 无法复制产物到统一目录: !EXE_PATH!
+            set "TASK_EXIT_CODE=1"
+        ) else (
+            echo [同步] 已复制产物到统一目录: !EXE_PATH!
+        )
+    ) else (
+        echo [错误] 未找到预期构建产物: !MOD_OUTPUT_EXE!
+        set "TASK_EXIT_CODE=1"
+    )
+)
 
 :AFTER_BUILD_RUN
 :: 记录单项结束时间
@@ -472,7 +500,7 @@ echo ===========================================================================
 echo 源产物目录  : !DIST_DIR!
 echo 目标生产目录: !DEPLOY_DIR!
 echo --------------------------------------------------------------------------------
-set "LATEST_LIST=instock_MonitorTK.exe ATS_Terminal.exe 人气共振2.22.exe MultiPeriodTester.exe manage_window_layout.exe"
+set "LATEST_LIST=instock_MonitorTK.exe ATS_Terminal.exe 人气共振2.22.exe MultiPeriodTester.exe manage_window_layout.exe WindowsDirectoryMigrator.exe"
 set "FOUND_COUNT=0"
 for %%F in (!LATEST_LIST!) do (
     if exist "!DIST_DIR!\%%F" (
