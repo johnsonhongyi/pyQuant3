@@ -1311,3 +1311,62 @@ def test_post_reset_dgpu_triggers_delayed_silent_dwm_refresh():
         assert "dwm_refresh" in events
         assert events.index(("hook", 100.0)) < events.index("dwm_refresh")
         assert events.index("dwm_refresh") < events.index("screen_off")
+
+
+def test_single_external_only_switches_internal_and_restores_external():
+    with tempfile.TemporaryDirectory() as td:
+        topo_now = {
+            "active_count": 1,
+            "has_external_connected": True,
+            "internal_active": False,
+            "external_active": True,
+        }
+        ctrl, events, _, sp = _make_controller(td, query_topology_fn=lambda: dict(topo_now))
+        ok, msg = ctrl.enter_internal_eco({"display_eco_drop_refresh_60hz": False}, manual=False)
+        assert ok is True
+        assert "D3" in msg
+        assert ("save_topo",) in events
+        assert ("switch", "internal") in events
+        assert ("reset",) not in events
+        st = dec.DisplayEcoStateStore.load(path=sp)
+        assert st["auto_switched_to_internal"] is True
+        assert st["saved_restore_mode"] == "external"
+        assert st["saved_active_count"] == 1
+
+        events.clear()
+        ok_r, msg_r = ctrl.restore_dual_screen()
+        assert ok_r is True
+        assert "仅外屏" in msg_r
+        assert ("switch", "external") in events
+        assert ("switch", "extend") not in events
+        assert any(e[0] == "restore_topo" for e in events)
+        assert ("callback_restored",) in events
+        st_after = dec.DisplayEcoStateStore.load(path=sp)
+        assert st_after["auto_switched_to_internal"] is False
+        assert st_after["saved_restore_mode"] == ""
+
+
+def test_multi_external_without_internal_restores_external_with_topology():
+    with tempfile.TemporaryDirectory() as td:
+        topo_now = {
+            "active_count": 2,
+            "has_external_connected": True,
+            "internal_active": False,
+            "external_active": True,
+        }
+        ctrl, events, _, sp = _make_controller(td, query_topology_fn=lambda: dict(topo_now))
+        ok, _ = ctrl.enter_internal_eco({"display_eco_drop_refresh_60hz": False}, manual=False)
+        assert ok is True
+        assert ("save_topo",) in events
+        assert ("switch", "internal") in events
+        st = dec.DisplayEcoStateStore.load(path=sp)
+        assert st["saved_restore_mode"] == "external"
+        assert st["saved_active_count"] == 2
+
+        events.clear()
+        ok_r, _ = ctrl.restore_dual_screen()
+        assert ok_r is True
+        assert ("switch", "external") in events
+        assert ("switch", "extend") not in events
+        assert any(e[0] == "restore_topo" for e in events)
+        assert ("callback_restored",) in events

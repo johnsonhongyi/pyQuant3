@@ -166,7 +166,10 @@ _EXTRA_SYSTEM_NEVER_SUSPEND: frozenset[str] = frozenset({
     "systemsettings.exe",
 })
 
-SUSPEND_NEVER_NAMES: frozenset[str] = PROTECTED_PROCESS_NAMES | _EXTRA_SYSTEM_NEVER_SUSPEND | frozenset({
+SUSPEND_NEVER_NAMES: frozenset[str] = _EXTRA_SYSTEM_NEVER_SUSPEND | frozenset({
+    "manage_window_layout.exe",
+    "explorer.exe",
+    "dwm.exe",
     "xiadan.exe",
     "instock_monitortk_nuita.exe",
     "ats_terminal_nuitka.exe",

@@ -70,7 +70,9 @@ _USER_GPU_PREFS_SUBKEY = r"Software\Microsoft\DirectX\UserGpuPreferences"
 _QDC_ALL_PATHS = 0x00000001
 _QDC_ONLY_ACTIVE_PATHS = 0x00000002
 _SDC_TOPOLOGY_INTERNAL = 0x00000001
+_SDC_TOPOLOGY_CLONE = 0x00000002
 _SDC_TOPOLOGY_EXTEND = 0x00000004
+_SDC_TOPOLOGY_EXTERNAL = 0x00000008
 _SDC_APPLY = 0x00000080
 _DISPLAYCONFIG_OUTPUT_TECH_INTERNAL = 0x80000000
 _DISPLAYCONFIG_OUTPUT_TECH_DISPLAYPORT_EMBEDDED = 11
@@ -945,38 +947,66 @@ def is_remote_session() -> bool:
 
 
 def query_display_topology() -> Dict[str, Any]:
-    """检测当前活跃屏幕数与外接显示器物理在位状态。"""
+    """检测当前活跃屏幕数、内外屏活动状态与外接显示器物理在位状态。"""
     if os.name != "nt":
-        return {"active_count": 1, "has_external_connected": False}
+        return {
+            "active_count": 1,
+            "has_external_connected": False,
+            "internal_active": True,
+            "external_active": False,
+        }
     try:
         active_paths = _query_display_paths(_QDC_ONLY_ACTIVE_PATHS)
         all_paths = _query_display_paths(_QDC_ALL_PATHS)
         active_count = len(active_paths)
-        has_ext = False
-        for p in all_paths:
-            if not p.targetInfo.targetAvailable:
-                continue
+        internal_active = False
+        external_active = False
+        for p in active_paths:
             tech = int(p.targetInfo.outputTechnology) & 0xFFFFFFFF
-            if tech not in _INTERNAL_TECHS:
-                has_ext = True
-                break
+            if tech in _INTERNAL_TECHS:
+                internal_active = True
+            else:
+                external_active = True
+        has_ext = external_active
+        if not has_ext:
+            for p in all_paths:
+                if not p.targetInfo.targetAvailable:
+                    continue
+                tech = int(p.targetInfo.outputTechnology) & 0xFFFFFFFF
+                if tech not in _INTERNAL_TECHS:
+                    has_ext = True
+                    break
         if active_count <= 0:
             active_count = 1
+        if not internal_active and not external_active:
+            internal_active = True
         return {
             "active_count": active_count,
             "has_external_connected": has_ext,
+            "internal_active": internal_active,
+            "external_active": external_active,
         }
     except Exception as exc:
         logger.debug(f"[DisplayEco] QueryDisplayConfig 异常，回退 EnumDisplayMonitors: {exc}")
         try:
             cnt = int(ctypes.windll.user32.GetSystemMetrics(80))  # SM_CMONITORS
-            return {"active_count": max(1, cnt), "has_external_connected": cnt >= 2}
+            return {
+                "active_count": max(1, cnt),
+                "has_external_connected": cnt >= 2,
+                "internal_active": True,
+                "external_active": cnt >= 2,
+            }
         except Exception:
-            return {"active_count": 1, "has_external_connected": False}
+            return {
+                "active_count": 1,
+                "has_external_connected": False,
+                "internal_active": True,
+                "external_active": False,
+            }
 
 
 def switch_display_topology(mode: str, *, runner: Optional[Callable[..., Any]] = None) -> Tuple[bool, str]:
-    """切换显示拓扑：mode='internal'（仅内屏）或 'extend'（扩展双屏）。"""
+    """切换显示拓扑：mode='internal'（仅内屏）、'extend'（扩展多屏）、'external'（仅外屏）或 'clone'（复制）。"""
     m = str(mode or "").strip().lower()
     if m == "internal":
         sdc_flag = _SDC_APPLY | _SDC_TOPOLOGY_INTERNAL
@@ -984,6 +1014,12 @@ def switch_display_topology(mode: str, *, runner: Optional[Callable[..., Any]] =
     elif m == "extend":
         sdc_flag = _SDC_APPLY | _SDC_TOPOLOGY_EXTEND
         ds_arg = "/extend"
+    elif m == "external":
+        sdc_flag = _SDC_APPLY | _SDC_TOPOLOGY_EXTERNAL
+        ds_arg = "/external"
+    elif m == "clone":
+        sdc_flag = _SDC_APPLY | _SDC_TOPOLOGY_CLONE
+        ds_arg = "/clone"
     else:
         return False, f"不支持的显示模式: {mode}"
 
@@ -2159,7 +2195,9 @@ class DisplayEcoController:
 
             topo = self._query_topology()
             active_cnt = int(topo.get("active_count", 1) or 1)
-            if not manual and active_cnt < 2:
+            external_active = bool(topo.get("external_active", active_cnt >= 2))
+            internal_active = bool(topo.get("internal_active", True))
+            if not manual and active_cnt < 2 and not external_active:
                 if returned_from_rdp:
                     state = DisplayEcoStateStore.load(path=self._state_path)
                     state["last_action"] = "returned_console_and_released"
@@ -2194,9 +2232,11 @@ class DisplayEcoController:
                     action_verb="已处于仅内屏",
                 )
 
+            needs_restore = (active_cnt >= 2) or external_active
+            restore_mode = "external" if (external_active and not internal_active) else "extend"
             saved_file = ""
             saved_layout_scheme = ""
-            if active_cnt >= 2:
+            if needs_restore:
                 ok_save, save_res = self._save_topology()
                 if ok_save and save_res:
                     saved_file = str(save_res)
@@ -2208,9 +2248,11 @@ class DisplayEcoController:
 
             cur_hz = self._get_refresh(DEFAULT_INTERNAL_DEVICE) or 0
             state = DisplayEcoStateStore.load(path=self._state_path)
-            if active_cnt >= 2 or manual:
+            if needs_restore or manual:
                 state["auto_switched_to_internal"] = True
                 state["switched_at"] = time.time()
+                state["saved_restore_mode"] = restore_mode
+                state["saved_active_count"] = active_cnt
                 if saved_file:
                     state["saved_topology_file"] = saved_file
                 if saved_layout_scheme:
@@ -2297,9 +2339,22 @@ class DisplayEcoController:
                 self._log("ℹ️ [双屏节能] 外接显示器已断开，保持仅内屏")
                 return False, "外接显示器已断开，保持仅内屏"
 
-            ok_sw, sw_msg = self._switch_topology("extend")
+            restore_mode = str(state.get("saved_restore_mode") or "extend").strip().lower()
+            if restore_mode not in ("extend", "external", "clone"):
+                restore_mode = "extend"
+            saved_active_count = int(state.get("saved_active_count") or (1 if restore_mode == "external" else 2))
+            mode_label = "仅外屏显示" if restore_mode == "external" else ("复制显示" if restore_mode == "clone" else "扩展多屏显示")
+
+            def _is_post_restored(pt: Dict[str, Any]) -> bool:
+                ac = int(pt.get("active_count", 1) or 1)
+                if restore_mode == "external":
+                    ext_ok = bool(pt.get("external_active", ac >= 1 and pt.get("has_external_connected", False)))
+                    return ext_ok and ac >= (2 if saved_active_count >= 2 else 1)
+                return ac >= 2
+
+            ok_sw, sw_msg = self._switch_topology(restore_mode)
             if not ok_sw:
-                self._log(f"❌ [双屏节能] 恢复扩展多屏失败: {sw_msg}")
+                self._log(f"❌ [双屏节能] 恢复{mode_label}失败: {sw_msg}")
                 return False, sw_msg
 
             # 强制复检后置会话与拓扑，杜绝 D3 唤醒延迟或 RDP 接入竞态误清 auto_switched_to_internal
@@ -2310,24 +2365,24 @@ class DisplayEcoController:
                 return False, "恢复期间会话切离本地控制台，已保留待恢复标记"
 
             post_topo = self._query_topology()
-            if not force and int(post_topo.get("active_count", 1) or 1) < 2:
-                # 独显刚从 D3Cold 唤醒时首帧可能尚未点亮第二屏，重试一次
+            if not force and not _is_post_restored(post_topo):
+                # 独显刚从 D3Cold 唤醒时首帧可能尚未点亮外屏，重试一次
                 self._sleep(1.2)
                 if not self.is_local_active_session():
                     self._rdp_restore_deferred_logged = True
                     self._log("ℹ️ [双屏节能] 恢复重试前会话切离本地控制台，已保留待恢复标记")
                     return False, "恢复期间会话切离本地控制台，已保留待恢复标记"
-                self._switch_topology("extend")
+                self._switch_topology(restore_mode)
                 self._sleep(1.0)
                 post_topo = self._query_topology()
 
-            if not force and int(post_topo.get("active_count", 1) or 1) < 2:
+            if not force and not _is_post_restored(post_topo):
                 if not post_topo.get("has_external_connected", False):
                     DisplayEcoStateStore.clear_switched_flag(path=self._state_path)
                     self._log("ℹ️ [双屏节能] 确认外接显示器已断开，保持仅内屏")
                     return False, "外接显示器已断开，保持仅内屏"
-                self._log("⚠️ [双屏节能] 外接屏在位但暂未点亮双屏，保留恢复标记待下次重试")
-                return False, "外接屏在位但暂未点亮双屏，已保留待恢复标记"
+                self._log(f"⚠️ [双屏节能] 外接屏在位但暂未点亮{mode_label}，保留恢复标记待下次重试")
+                return False, f"外接屏在位但暂未点亮{mode_label}，已保留待恢复标记"
 
             saved_hz = int(state.get("saved_internal_hz", 0) or 0)
             saved_dev = str(state.get("saved_internal_device") or DEFAULT_INTERNAL_DEVICE)
@@ -2337,11 +2392,13 @@ class DisplayEcoController:
             state["auto_switched_to_internal"] = False
             state["saved_internal_hz"] = 0
             state["saved_layout_scheme"] = ""
-            state["last_action"] = "restored_extend"
+            state["saved_restore_mode"] = ""
+            state["saved_active_count"] = 0
+            state["last_action"] = f"restored_{restore_mode}"
             DisplayEcoStateStore.save(state, path=self._state_path)
-            self._log("☀️ [双屏节能] 已自动恢复扩展多屏显示")
+            self._log(f"☀️ [双屏节能] 已自动恢复{mode_label}")
 
-            if saved_hz > 60:
+            if restore_mode != "external" and saved_hz > 60:
                 if self._set_refresh(saved_dev, saved_hz):
                     self._log(f"🖥️ [双屏节能] 内屏刷新率已还原至 {saved_hz}Hz")
 
@@ -2352,6 +2409,6 @@ class DisplayEcoController:
                     logger.debug(f"[DisplayEco] 拓扑校准提示: {exc}")
 
             self._notify_display_restored(saved_layout_scheme)
-            return True, "已恢复扩展多屏并通知布局归位"
+            return True, f"已恢复{mode_label}并通知布局归位"
         finally:
             self._op_lock.release()
