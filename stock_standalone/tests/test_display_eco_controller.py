@@ -1310,7 +1310,7 @@ def test_post_reset_dgpu_triggers_delayed_silent_dwm_refresh():
         assert ("hook", 100.0) in events
         assert "dwm_refresh" in events
         assert events.index(("hook", 100.0)) < events.index("dwm_refresh")
-        assert events.index("dwm_refresh") < events.index("screen_off")
+        assert events.index("dwm_refresh") < (len(events) - 1 - events[::-1].index("screen_off"))
 
 
 def test_single_external_only_switches_internal_and_restores_external():

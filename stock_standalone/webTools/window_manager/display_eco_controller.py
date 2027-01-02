@@ -1738,8 +1738,8 @@ class DisplayEcoController:
         except Exception:
             return False
 
-    def _maybe_turn_off_monitor(self, cfg: Dict[str, Any], *, manual: bool) -> bool:
-        """仅在自动闲置节能（非手动测试、非 RDP、未被唤醒中断）完成后关闭屏幕背光。"""
+    def _maybe_turn_off_monitor(self, cfg: Dict[str, Any], *, manual: bool, stage: str = "") -> bool:
+        """在自动闲置节能（非手动测试、非 RDP、未被唤醒中断）各步骤及收尾时关闭屏幕背光。"""
         if manual:
             return False
         if not bool(cfg.get("display_eco_turn_off_screen", True)):
@@ -1757,7 +1757,10 @@ class DisplayEcoController:
         except Exception:
             ok = False
         if ok:
-            self._log("🌑 [双屏节能] 已自动关闭显示器背光（动键鼠立即点亮并恢复多屏）")
+            if stage:
+                self._log(f"🌑 [双屏节能] {stage}后已检测并保持关屏")
+            else:
+                self._log("🌑 [双屏节能] 已自动关闭显示器背光（动键鼠立即点亮并恢复多屏）")
         return ok
 
     def _wait_interruptible(self, seconds: float) -> bool:
@@ -1803,6 +1806,7 @@ class DisplayEcoController:
             ok, msg = False, str(exc)
         if ok:
             self._log(f"🧹 [{prefix_label}] ResetDGPU 进入 D3 后已延迟 5s 静默刷新 dwm.exe，消除合成空转")
+            self._maybe_turn_off_monitor(cfg, manual=manual, stage="DWM刷新")
             if bool(cfg.get("display_eco_restart_explorer", False)):
                 if self._wait_interruptible(1.5):
                     self._log(f"⚡ [{prefix_label}] 检测到唤醒恢复，取消 DWM 刷新后温和重启 explorer.exe")
@@ -1814,6 +1818,11 @@ class DisplayEcoController:
                                 self._synthetic_input_until_mono, self._monotonic() + 6.0
                             )
                             self._log(f"🧹 [{prefix_label}] DWM 刷新后已温和重启 explorer.exe，重建 XAML/WinUI3 输入通道")
+                            # 等待 explorer / WebView2 冷启动收尾（可被按键唤醒中断），避免刚关屏即被重新点亮
+                            if self._wait_interruptible(5.0):
+                                self._log(f"⚡ [{prefix_label}] 检测到唤醒恢复，中止 explorer 重启后关屏收尾")
+                                return True
+                            self._maybe_turn_off_monitor(cfg, manual=manual, stage="explorer重启")
                         else:
                             self._log(f"⚠️ [{prefix_label}] DWM 刷新后温和重启 explorer.exe 未成功")
                     except Exception as exc_exp:
@@ -1943,6 +1952,7 @@ class DisplayEcoController:
                         f"🧹 [{prefix_label}] 已温和释放外壳进程: killed={rel.get('killed')}, "
                         f"explorer_restarted={rel.get('explorer_restarted')}"
                     )
+                    self._maybe_turn_off_monitor(cfg, manual=manual, stage="外壳释放")
                 if self._wait_interruptible(4.0):
                     self._log(f"⚡ [{prefix_label}] 检测到唤醒恢复，中止后续独显释放步骤")
                     return False, "已被唤醒中断"
@@ -2017,6 +2027,7 @@ class DisplayEcoController:
                 ok_rst, rst_msg = self._run_reset_task()
                 self._log(("🔄 " if ok_rst else "⚠️ ") + f"[{prefix_label}] 第3层独显软复位: {rst_msg}")
                 if ok_rst:
+                    self._maybe_turn_off_monitor(cfg, manual=manual, stage="触发ResetDGPU")
                     polled_state, waited = self._poll_dgpu_for_d3(
                         first_wait_sec=6.0, total_wait_sec=60.0, interval_sec=2.0
                     )
@@ -2061,6 +2072,7 @@ class DisplayEcoController:
                                 f"🧹 [{prefix_label}] 软复位后外壳进程重占独显，已二次释放: "
                                 f"killed={rel2.get('killed')}, explorer_restarted={rel2.get('explorer_restarted')}"
                             )
+                            self._maybe_turn_off_monitor(cfg, manual=manual, stage="二次外壳释放")
                             polled2, waited2 = self._poll_dgpu_for_d3(
                                 first_wait_sec=4.0, total_wait_sec=20.0, interval_sec=2.0
                             )
@@ -2269,6 +2281,9 @@ class DisplayEcoController:
                 self._log(f"❌ [双屏节能] 切换仅内屏失败: {sw_msg}")
                 return False, sw_msg
 
+            # 切换仅内屏完成瞬间立即下发关屏，抢在写盘/日志/降频之前压暗内屏
+            self._maybe_turn_off_monitor(cfg, manual=manual, stage="切回仅内屏")
+
             state["last_action"] = "switched_internal"
             DisplayEcoStateStore.save(state, path=self._state_path)
             self._log(
@@ -2279,6 +2294,8 @@ class DisplayEcoController:
             if bool(cfg.get("display_eco_drop_refresh_60hz", True)) and cur_hz > 60:
                 if self._set_refresh(DEFAULT_INTERNAL_DEVICE, 60):
                     self._log(f"🖥️ [双屏节能] 内屏刷新率已从 {cur_hz}Hz 降至 60Hz")
+                    # 降频会触发显示模式重设，补一次关屏保持
+                    self._maybe_turn_off_monitor(cfg, manual=manual, stage="降频60Hz")
 
             # 第 2 层：等待 4s 后零唤醒读取 D0/D3（可被唤醒操作立即中断）
             if self._wait_interruptible(4.0):
