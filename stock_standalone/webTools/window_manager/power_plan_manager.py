@@ -2785,6 +2785,7 @@ if _HAS_QT:
             gl.setVerticalSpacing(8)
             gl.setHorizontalSpacing(10)
             self.chk_enabled = QCheckBox("启用后台自动切换")
+            self.chk_enabled.toggled.connect(self._sync_auto_toggle_btn)
             gl.addWidget(self.chk_enabled, 0, 0, 1, 2)
             self.lbl_sched_preview = QLabel("")
             self.lbl_sched_preview.setStyleSheet("color:#4ade80;font-weight:bold;")
@@ -3166,6 +3167,10 @@ if _HAS_QT:
             self.btn_dgpu_diag.clicked.connect(self._do_dgpu_diag)
             h3.addWidget(self.btn_dgpu_diag)
             h3.addStretch(1)
+            self.btn_toggle_auto = QPushButton("⏸ 停用自动切换")
+            self.btn_toggle_auto.setToolTip("一键开启或停用后台自动切换，点击后立即自动持久化并生效")
+            self.btn_toggle_auto.clicked.connect(self._toggle_auto_switch_and_save)
+            h3.addWidget(self.btn_toggle_auto)
             b_save = QPushButton("💾 保存并应用")
             b_save.setStyleSheet("background:#16a34a;")
             b_save.clicked.connect(self._save)
@@ -3206,6 +3211,7 @@ if _HAS_QT:
         def _refresh_all(self):
             self._refresh_plans_and_backups(keep_selection=False)
             self.chk_enabled.setChecked(bool(self.cfg.get("enabled")))
+            self._sync_auto_toggle_btn(self.chk_enabled.isChecked())
             self._schedules = _pmb.normalize_schedules(self.cfg)
             self._render_schedules_table()
             self.spn_idle.setValue(int(self.cfg.get("idle_minutes", 10)))
@@ -3861,6 +3867,44 @@ if _HAS_QT:
                 self._log(
                     f"📋 已更新挂起白名单（{len(dlg.selected_names())} 项）：{new_text or '（空）'}；请点击「💾 保存并应用」生效"
                 )
+
+        def _sync_auto_toggle_btn(self, enabled: Optional[bool] = None):
+            btn = getattr(self, "btn_toggle_auto", None)
+            if btn is None:
+                return
+            on = bool(self.chk_enabled.isChecked() if enabled is None else enabled)
+            if on:
+                btn.setText("⏸ 停用自动切换")
+                btn.setStyleSheet("background:#d97706;")
+            else:
+                btn.setText("▶ 开启自动切换")
+                btn.setStyleSheet("background:#2563eb;")
+
+        def _toggle_auto_switch_and_save(self):
+            new_enabled = not bool(self.chk_enabled.isChecked())
+            updated = dict(self.cfg)
+            updated["enabled"] = new_enabled
+            if new_enabled and (
+                updated.get("normal_guid") == updated.get("low_guid") or not updated.get("low_guid")
+            ):
+                QMessageBox.warning(self, "设置", "请先创建低功耗计划，并让常规计划与低功耗计划不同")
+                return
+            if PowerPlanStore.save(updated):
+                self.cfg = updated
+                self.chk_enabled.blockSignals(True)
+                self.chk_enabled.setChecked(new_enabled)
+                self.chk_enabled.blockSignals(False)
+                self._sync_auto_toggle_btn(new_enabled)
+                _pmb.invalidate_power_mode_cache()
+                if self.worker:
+                    self.worker.update_config(self.cfg)
+                self._update_schedule_preview()
+                if new_enabled:
+                    self._log("✅ 已开启后台自动切换（已自动持久化保存）")
+                else:
+                    self._log("⏸ 已停用后台自动切换（已自动持久化保存）")
+            else:
+                self._log("❌ 自动切换开关持久化失败")
 
         def _save(self):
             new_cfg = self._collect_cfg_from_ui()
